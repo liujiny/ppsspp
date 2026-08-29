@@ -990,6 +990,13 @@ void GPUDebugBuffer::Allocate(u32 stride, u32 height, GPUDebugBufferFormat fmt, 
 
 	u32 pixelSize = PixelSize();
 	data_ = new u8[pixelSize * stride * height];
+	// Orbis' allocator can return a low sentinel on exhaustion.  Treat it as
+	// allocation failure and clear ownership before callers or the destructor
+	// can dereference/free it.
+	if (!data_ || (uintptr_t)data_ < 0x100000000ULL || (uintptr_t)data_ == 0x2ffffffffULL) {
+		data_ = nullptr;
+		alloc_ = false;
+	}
 }
 
 void GPUDebugBuffer::Free() {

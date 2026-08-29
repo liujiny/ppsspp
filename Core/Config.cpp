@@ -64,6 +64,7 @@ http::RequestManager g_DownloadManager;
 
 Config g_Config;
 
+
 static bool jitForcedOff;
 
 #ifdef _DEBUG
@@ -520,7 +521,7 @@ int Config::NextValidBackend() {
 	if (failed.count((GPUBackend)iGPUBackend)) {
 		ERROR_LOG(Log::Config, "Graphics backend failed for %d, trying another", iGPUBackend);
 
-#if !PPSSPP_PLATFORM(UWP)
+#if !defined(PPSSPP_ORBIS_SOFTWARE_ONLY) && !PPSSPP_PLATFORM(UWP)
 		if (!failed.count(GPUBackend::VULKAN) && VulkanMayBeAvailable()) {
 			return (int)GPUBackend::VULKAN;
 		}
@@ -580,7 +581,12 @@ bool Config::IsBackendEnabled(GPUBackend backend) {
 	if (backend == GPUBackend::OPENGL)
 		return false;
 #endif
-	if (backend == GPUBackend::VULKAN && !VulkanMayBeAvailable())
+	if (backend == GPUBackend::VULKAN &&
+#if defined(PPSSPP_ORBIS_SOFTWARE_ONLY)
+		true)
+#else
+		!VulkanMayBeAvailable())
+#endif
 		return false;
 	return true;
 }

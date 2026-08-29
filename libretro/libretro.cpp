@@ -6,6 +6,7 @@
 #include <vector>
 #include <cstdlib>
 #include <mutex>
+#include <cstdarg>
 
 #include "Common/CPUDetect.h"
 #include "Common/Log.h"
@@ -26,6 +27,10 @@
 
 #include "Core/Config.h"
 #include "Core/ConfigValues.h"
+
+#if defined(__ORBIS__) || defined(ORBIS)
+extern "C" int32_t sceKernelDebugOutText(int32_t dbg_channel, const char *text, ...);
+#endif
 #include "Core/Core.h"
 #include "Core/MIPS/MIPS.h"
 #include "Core/HLE/sceCtrl.h"
@@ -106,6 +111,20 @@ size_t unserialize_size = 0;
 
 namespace Libretro
 {
+   void OrbisDiag(const char *fmt, ...)
+   {
+#if defined(__ORBIS__) || defined(ORBIS)
+      char text[256];
+      va_list args;
+      va_start(args, fmt);
+      vsnprintf(text, sizeof(text), fmt, args);
+      va_end(args);
+      sceKernelDebugOutText(0, text);
+#else
+      (void)fmt;
+#endif
+   }
+
    LibretroGraphicsContext *ctx;
    retro_environment_t environ_cb;
    retro_hw_context_type backend = RETRO_HW_CONTEXT_DUMMY;
@@ -1162,8 +1181,29 @@ static const struct retro_controller_info ports[] =
    { NULL, 0 }
 };
 
+#if defined(__ORBIS__) || defined(ORBIS)
+extern void *ppsspp_config_vtable[] __asm__("_ZTV6Config");
+extern void (*__init_array_start[])(void);
+extern void (*__init_array_end[])(void);
+
+static void ppsspp_run_init_array_once(void)
+{
+   static bool initialized = false;
+   if (initialized)
+      return;
+   initialized = true;
+   for (void (**fn)(void) = __init_array_start; fn < __init_array_end; ++fn)
+      if (*fn)
+         (*fn)();
+}
+#endif
+
 void retro_init(void)
 {
+#if defined(__ORBIS__) || defined(ORBIS)
+   ppsspp_run_init_array_once();
+   *reinterpret_cast<void **>(&g_Config) = ppsspp_config_vtable + 2;
+#endif
    TimeInit();
    SetCurrentThreadName("Main");
 
@@ -1664,6 +1704,13 @@ static void retro_input(void) {
 void retro_run(void) {
    if (g_pendingBoot) {
       BootState state = PSP_InitUpdate(&g_bootErrorString);
+      static unsigned boot_log_count = 0;
+      if (boot_log_count < 20) {
+         OrbisDiag("[PPSSPP ORBIS] PSP_InitUpdate state=%d run=%u error=%s\n", (int)state, boot_log_count + 1, g_bootErrorString.c_str());
+         if (log_cb)
+            log_cb(RETRO_LOG_INFO, "[PPSSPP ORBIS] PSP_InitUpdate state=%d run=%u error=%s\n", (int)state, boot_log_count + 1, g_bootErrorString.c_str());
+         boot_log_count++;
+      }
       switch (state) {
       case BootState::Failed:
          g_pendingBoot = false;

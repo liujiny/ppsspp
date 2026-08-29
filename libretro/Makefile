@@ -222,6 +222,49 @@ else ifeq ($(platform), tvos-arm64)
 	PLATFORM_EXT = darwin
 	TARGET_ARCH = arm
 
+# Sony PlayStation 4 loadable libretro SELF (OrbisDev + OpenOrbis)
+else ifeq ($(platform), orbis-dynamic)
+ifeq ($(strip $(ORBISDEV)),)
+$(error "Please set ORBISDEV in your environment")
+endif
+ifeq ($(strip $(OO_PS4_TOOLCHAIN)),)
+$(error "Please set OO_PS4_TOOLCHAIN in your environment")
+endif
+	TARGET := $(TARGET_NAME)_libretro.elf
+	TARGET_ARCH := x86_64
+	PLATFORM_EXT := orbis
+	CC := clang
+	CXX := clang++
+	LD := clang++
+	AR := llvm-ar
+	PLATCFLAGS += -DORBIS -D__ORBIS__ -D__PS4__ -D_BSD_SOURCE
+	CFLAGS += --target=x86_64-pc-freebsd12-elf -nostdinc -isysroot $(ORBISDEV)
+	CFLAGS += -isystem $(OO_PS4_TOOLCHAIN)/include -isystem $(shell $(CC) -print-resource-dir)/include
+	CFLAGS += -fshort-wchar -fPIC
+	CXXFLAGS += --target=x86_64-pc-freebsd12-elf -nostdinc -isysroot $(ORBISDEV)
+	# libc++ forwarding headers use include_next to reach the C headers, so the
+	# libc++ directory must precede the OpenOrbis C include directory.
+	CXXFLAGS += -isystem $(OO_PS4_TOOLCHAIN)/include/c++/v1 -isystem $(OO_PS4_TOOLCHAIN)/include
+	CXXFLAGS += -isystem $(shell $(CC) -print-resource-dir)/include -fshort-wchar -fPIC
+	LDFLAGS += -nostdlib -nostartfiles --target=x86_64-pc-freebsd12-elf -fuse-ld=lld -Wl,-z,separate-code -Wl,-m,elf_x86_64 -Wl,-pie -Wl,--no-dynamic-linker -Wl,--export-dynamic -Wl,--build-id=none
+	LDFLAGS += -Wl,--script,$(CORE_DIR)/link-orbis-dynamic.x -Wl,--version-script=$(CURDIR)/libretro-version-script
+	LDFLAGS += -Wl,--allow-multiple-definition
+	LDLIBS += $(OO_PS4_TOOLCHAIN)/lib/crtlib.o
+	PS4_DYNAMIC_ALLOCATOR_DIR := $(CURDIR)/.orbis-dynamic-allocator
+	PS4_DYNAMIC_ALLOCATOR_NAMES := malloc.lo strdup.lo __errno_location.lo expand_heap.lo madvise.lo mmap.lo mremap.lo munmap.lo __wait.lo
+	PS4_DYNAMIC_ALLOCATOR_OBJECTS := $(addprefix $(PS4_DYNAMIC_ALLOCATOR_DIR)/,$(PS4_DYNAMIC_ALLOCATOR_NAMES))
+	PS4_DYNAMIC_ALLOCATOR_STAMP := $(PS4_DYNAMIC_ALLOCATOR_DIR)/.ready
+	LDLIBS += $(PS4_DYNAMIC_ALLOCATOR_OBJECTS)
+	LDLIBS += -L$(OO_PS4_TOOLCHAIN)/lib $(OO_PS4_TOOLCHAIN)/lib/libc++.a $(OO_PS4_TOOLCHAIN)/lib/libc++abi.a $(OO_PS4_TOOLCHAIN)/lib/libunwind.a $(OO_PS4_TOOLCHAIN)/lib/libpthread.a $(OO_PS4_TOOLCHAIN)/lib/libc.a
+	PS4_DYNAMIC_STUB_DIR := $(CURDIR)/.orbis-dynamic-stubs
+	PS4_DYNAMIC_STUBS := $(PS4_DYNAMIC_STUB_DIR)/libkernel.so $(PS4_DYNAMIC_STUB_DIR)/libSceLibcInternal.so $(PS4_DYNAMIC_STUB_DIR)/libSceNet.so
+	PS4_CREATE_FSELF := $(OO_PS4_TOOLCHAIN)/bin/linux/create-fself
+	PS4_CORE_OELF := $(TARGET_NAME)_libretro.oelf
+	PS4_CORE_SELF := $(TARGET_NAME)_libretro.self
+	PS4_CORE_PAID := 0x3800000000000011
+	LDLIBS += -L$(PS4_DYNAMIC_STUB_DIR) -lkernel -lSceLibcInternal -lSceNet
+	EXTRA_DEPS += $(PS4_DYNAMIC_ALLOCATOR_STAMP) $(PS4_DYNAMIC_STUBS)
+
 # Android
 else ifneq (,$(findstring android,$(platform)))
 	fpic = -fPIC
@@ -421,16 +464,49 @@ endif
 
 include Makefile.common
 
-ifeq ($(GLES), 1)
+ifeq ($(platform),orbis-dynamic)
+# The first Orbis target intentionally exposes only the software renderer.
+# Keep the shared GPU implementation and omit backends which would require
+# unavailable desktop/OpenGL/Vulkan libraries or a hardware context.
+SOURCES_CXX := $(filter-out $(GPUDIR)/Vulkan/%, $(SOURCES_CXX))
+SOURCES_CXX := $(filter-out $(GPUDIR)/GLES/%, $(SOURCES_CXX))
+SOURCES_CXX := $(filter-out $(GPUDIR)/OpenGL/%, $(SOURCES_CXX))
+SOURCES_CXX := $(filter-out $(COMMONDIR)/GPU/GLES/%, $(SOURCES_CXX))
+SOURCES_CXX := $(filter-out $(COMMONDIR)/Render/OpenGL/%, $(SOURCES_CXX))
+SOURCES_CXX := $(filter-out $(LIBRETRODIR)/LibretroGL%, $(SOURCES_CXX))
+SOURCES_CXX := $(filter-out $(LIBRETRODIR)/LibretroVulkan%, $(SOURCES_CXX))
+SOURCES_CXX := $(filter-out $(COMMONDIR)/GPU/Vulkan/%, $(SOURCES_CXX))
+SOURCES_CXX := $(filter-out $(COMMONDIR)/GPU/OpenGL/%, $(SOURCES_CXX))
+SOURCES_CXX += $(CURDIR)/orbis-compat/gl-features-stub.cpp
+SOURCES_C := $(filter-out $(COMMONDIR)/GPU/OpenGL/%, $(SOURCES_C))
+SOURCES_CXX := $(filter-out $(EXTDIR)/vma/vk_mem_alloc.cpp, $(SOURCES_CXX))
+SOURCES_CXX := $(filter-out $(GPUDIR)/Common/VertexShaderGenerator.cpp, $(SOURCES_CXX))
+SOURCES_CXX := $(filter-out $(GPUDIR)/Common/FragmentShaderGenerator.cpp, $(SOURCES_CXX))
+COREFLAGS += -DPPSSPP_ORBIS_SOFTWARE_ONLY -DPPSSPP_NO_VULKAN
+COREFLAGS := $(filter-out -DVK_USE_PLATFORM_XLIB_KHR, $(COREFLAGS))
+CXXFLAGS += -I$(CURDIR)/orbis-compat
+CFLAGS += -I$(CURDIR)/orbis-compat
+CXXFLAGS += -include $(CURDIR)/orbis-cmath-compat.h
+CFLAGS += -include $(CURDIR)/orbis-cmath-compat.h
+endif
+
+ifeq ($(platform),orbis-dynamic)
+	# Software-only PS4 core: do not advertise a desktop GL backend.
+else ifeq ($(GLES), 1)
 	GLFLAGS += -DGLES -DUSING_GLES2
 else
 	GLFLAGS += -DHAVE_OPENGL
 endif
 
-COREFLAGS += -D__LIBRETRO__ -DPPSSPP -DWITH_UPNP -DGLEW_STATIC -DGLEW_NO_GLU -DMINIUPNP_STATICLIB
+COREFLAGS += -D__LIBRETRO__ -DPPSSPP -DGLEW_STATIC -DGLEW_NO_GLU
+ifneq ($(platform), orbis-dynamic)
+	COREFLAGS += -DWITH_UPNP -DMINIUPNP_STATICLIB
+endif
 ifneq ($(platform), emscripten)
+	ifneq ($(platform), orbis-dynamic)
 	# ffmpeg does not work with emscripten
 	COREFLAGS += -DUSE_FFMPEG
+	endif
 endif
 
 ifeq ($(DEBUG), 1)
@@ -468,7 +544,7 @@ CXXFLAGS    += $(CPUOPTS) $(COREFLAGS) $(FFMPEGINCFLAGS) $(INCFLAGS) $(INCFLAGS_
 CFLAGS		+= $(CPUOPTS) $(COREFLAGS) $(FFMPEGINCFLAGS) $(INCFLAGS) $(INCFLAGS_PLATFORM) $(PLATCFLAGS) $(fpic) $(PLATCFLAGS) $(CPUFLAGS) $(GLFLAGS) $(DYNAFLAGS)
 
 LDFLAGS		+= $(FFMPEGLDFLAGS) $(fpic)
-ifeq (,$(findstring android,$(platform))$(findstring msvc,$(platform)))
+ifeq (,$(findstring android,$(platform))$(findstring msvc,$(platform))$(findstring orbis-dynamic,$(platform)))
    LDFLAGS	+= -lpthread
 endif
 
@@ -499,11 +575,36 @@ all: $(TARGET)
 %.o: %.cpp
 	$(CXX) $(CXXFLAGS) -c $(OBJOUT)$@ $<
 
-$(TARGET): $(OBJECTS)
+$(TARGET): $(OBJECTS) $(EXTRA_DEPS)
 ifeq ($(STATIC_LINKING), 1)
 	$(AR) rcs $(TARGET) $(OBJECTS)
 else
-	$(LD) $(LINKOUT)$@ $(OBJECTS) $(LDFLAGS) $(GL_LIB)
+	$(LD) $(LINKOUT)$@ $(OBJECTS) $(LDFLAGS) $(GL_LIB) $(LDLIBS)
+endif
+
+ifeq ($(platform),orbis-dynamic)
+$(PS4_DYNAMIC_ALLOCATOR_STAMP):
+	@mkdir -p $(PS4_DYNAMIC_ALLOCATOR_DIR)
+	@cd $(PS4_DYNAMIC_ALLOCATOR_DIR) && $(AR) x $(OO_PS4_TOOLCHAIN)/lib/libc.a $(PS4_DYNAMIC_ALLOCATOR_NAMES)
+	@touch $@
+
+$(PS4_DYNAMIC_STUB_DIR)/libkernel.so:
+	@mkdir -p $(PS4_DYNAMIC_STUB_DIR)
+	@ln -sf $(ORBISDEV)/usr/lib/libkernel_stub.so $@
+
+$(PS4_DYNAMIC_STUB_DIR)/libSceLibcInternal.so:
+	@mkdir -p $(PS4_DYNAMIC_STUB_DIR)
+	@ln -sf $(ORBISDEV)/usr/lib/libSceLibcInternal_stub.so $@
+
+$(PS4_DYNAMIC_STUB_DIR)/libSceNet.so:
+	@mkdir -p $(PS4_DYNAMIC_STUB_DIR)
+	@ln -sf $(OO_PS4_TOOLCHAIN)/lib/libSceNet.so $@
+
+.PHONY: orbis-self
+orbis-self: $(TARGET) $(PS4_DYNAMIC_STUBS)
+	OO_PS4_TOOLCHAIN=$(OO_PS4_TOOLCHAIN) $(PS4_CREATE_FSELF) \
+		-in $(TARGET) --out $(PS4_CORE_OELF) --lib $(PS4_CORE_SELF) \
+		--libname ppsspp_libretro --library-path $(PS4_DYNAMIC_STUB_DIR) --paid $(PS4_CORE_PAID)
 endif
 
 clean:

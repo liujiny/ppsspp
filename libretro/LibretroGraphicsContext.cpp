@@ -1,8 +1,10 @@
 
 #include "libretro/LibretroGraphicsContext.h"
+#ifndef PPSSPP_ORBIS_SOFTWARE_ONLY
 #include "libretro/LibretroGLContext.h"
 #include "libretro/LibretroGLCoreContext.h"
 #include "libretro/LibretroVulkanContext.h"
+#endif
 #ifdef _WIN32
 #include "libretro/LibretroD3D11Context.h"
 #endif
@@ -92,6 +94,9 @@ void LibretroGraphicsContext::GotBackbuffer() { draw_->HandleEvent(Draw::Event::
 void LibretroGraphicsContext::LostBackbuffer() { draw_->HandleEvent(Draw::Event::LOST_BACKBUFFER, -1, -1); }
 
 LibretroGraphicsContext *LibretroGraphicsContext::CreateGraphicsContext() {
+	#ifdef PPSSPP_ORBIS_SOFTWARE_ONLY
+	return new LibretroSoftwareContext();
+	#else
 	LibretroGraphicsContext *ctx;
 
 	retro_hw_context_type preferred;
@@ -155,6 +160,7 @@ LibretroGraphicsContext *LibretroGraphicsContext::CreateGraphicsContext() {
 	ctx = new LibretroSoftwareContext();
 	ctx->InitAPI(nullptr, nullptr, &errorMessage);
 	return ctx;
+	#endif
 }
 
 std::vector<u32> ConvertFramebufferForLibretro(const GPUDebugBuffer *buffer, u32 stride, u32 h) {

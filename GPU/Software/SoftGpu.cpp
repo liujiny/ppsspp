@@ -42,6 +42,9 @@
 #include "GPU/Software/Rasterizer.h"
 #include "GPU/Software/Sampler.h"
 #include "GPU/Software/SoftGpu.h"
+#if defined(__ORBIS__) || defined(ORBIS)
+namespace Libretro { void OrbisDiag(const char *fmt, ...); }
+#endif
 #include "GPU/Software/TransformUnit.h"
 #include "GPU/Common/DrawEngineCommon.h"
 #include "GPU/Common/PresentationCommon.h"
@@ -1352,6 +1355,9 @@ static DrawingCoords GetTargetSize(int stride) {
 }
 
 bool SoftGPU::GetCurrentFramebuffer(GPUDebugBuffer &buffer, GPUDebugFramebufferType type, int maxRes) {
+	#if defined(__ORBIS__)
+	static u8 orbisDisplayBuffer[480 * 272 * 4];
+	#endif
 	int stride = gstate.FrameBufStride();
 	DrawingCoords size = GetTargetSize(stride);
 	GEBufferFormat fmt = gstate.FrameBufFormat();
@@ -1366,12 +1372,34 @@ bool SoftGPU::GetCurrentFramebuffer(GPUDebugBuffer &buffer, GPUDebugFramebufferT
 		stride = displayStride_;
 		fmt = displayFormat_;
 		src = Memory::GetPointerOrException(displayFramebuf_);
+	#if defined(__ORBIS__)
+		static unsigned diag_count = 0;
+		if (diag_count < 20) {
+			unsigned first = src ? *reinterpret_cast<const unsigned *>(src) : 0;
+			unsigned sample_or = 0;
+			if (src) {
+				for (int i = 0; i < 64; ++i)
+					sample_or |= src[i];
+			}
+			Libretro::OrbisDiag("[PPSSPP ORBIS] display addr=%08x stride=%d fmt=%d src=%p first=%08x sample_or=%08x\n", displayFramebuf_, stride, (int)fmt, src, first, sample_or);
+			diag_count++;
+		}
+	#endif
 	}
 
-	buffer.Allocate(size.x, size.y, fmt);
+	#if defined(__ORBIS__)
+	if (type == GPU_DBG_FRAMEBUF_DISPLAY && size.x == 480 && size.y == 272) {
+		buffer = GPUDebugBuffer(orbisDisplayBuffer, size.x, size.y, fmt);
+	} else
+	#endif
+		buffer.Allocate(size.x, size.y, fmt);
 
 	const int depth = fmt == GE_FORMAT_8888 ? 4 : 2;
 	u8 *dst = buffer.GetData();
+	// On Orbis, an allocation failure may surface as a non-null low sentinel
+	// rather than nullptr.  Never pass such a pointer to memcpy.
+	if (!dst || (uintptr_t)dst < 0x100000000ULL || (uintptr_t)dst == 0x2ffffffffULL)
+		return false;
 	const int byteWidth = size.x * depth;
 	for (int16_t y = 0; y < size.y; ++y) {
 		memcpy(dst, src, byteWidth);

@@ -537,12 +537,20 @@ int upnpService(const unsigned int timeout) {
 }
 
 void __UPnPInit(const unsigned int timeout) {
+#if defined(__ORBIS__)
+	(void)timeout;
+	return;
+#else
 	_dbg_assert_(!g_upnpServiceThread.joinable());
 
 	g_upnpServiceThread = std::thread(upnpService, timeout);
+#endif
 }
 
 void __UPnPShutdown() {
+#if defined(__ORBIS__)
+	return;
+#else
 	_dbg_assert_(g_upnpServiceThread.joinable());
 	{
 		std::lock_guard<std::mutex> upnpGuard(g_upnpLock);
@@ -555,6 +563,7 @@ void __UPnPShutdown() {
 		g_upnpServiceThread.join();
 	}
 	INFO_LOG(Log::HTTP, "upnp thread shut down.");
+#endif
 }
 
 void UPnP_Add(const char* protocol, unsigned short port, unsigned short intport) {

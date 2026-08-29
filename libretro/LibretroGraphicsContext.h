@@ -17,6 +17,10 @@
 #define NATIVEHEIGHT 272
 #define SOFT_BMP_SIZE NATIVEWIDTH * NATIVEHEIGHT * 4
 
+namespace Libretro {
+void OrbisDiag(const char *fmt, ...);
+}
+
 class LibretroGraphicsContext : public GraphicsContext {
 public:
 	LibretroGraphicsContext() {}
@@ -74,17 +78,36 @@ class LibretroSoftwareContext : public LibretroGraphicsContext {
 public:
 	LibretroSoftwareContext() {}
 	void SwapBuffers() override {
+		static unsigned diag_count = 0;
 		GPUDebugBuffer buf;
 		u16 w = NATIVEWIDTH;
 		u16 h = NATIVEHEIGHT;
 		if (gpu) {
-			gpu->GetOutputFramebuffer(buf);
+			bool valid = gpu->GetOutputFramebuffer(buf);
+			if (diag_count < 20) {
+				unsigned first = 0;
+				if (valid && buf.GetData())
+					first = *reinterpret_cast<const unsigned *>(buf.GetData());
+				Libretro::OrbisDiag("[PPSSPP ORBIS] video valid=%d data=%p stride=%d height=%d first=%08x\n", valid ? 1 : 0, buf.GetData(), buf.GetStride(), buf.GetHeight(), first);
+				diag_count++;
+			}
+			if (!valid || !buf.GetData() || !buf.GetStride() || !buf.GetHeight()) {
+				if (video_cb)
+					video_cb(soft_bmp, w, h, w << 2);
+				return;
+			}
 			const std::vector<u32> pixels = ConvertFramebufferForLibretro(&buf, w, h);
+			if (pixels.size() != (size_t)w * h) {
+				if (video_cb)
+					video_cb(soft_bmp, w, h, w << 2);
+				return;
+			}
 			memcpy(soft_bmp, pixels.data(), SOFT_BMP_SIZE);
 		}
 		u32 offset = g_Config.bDisplayCropTo16x9 ? w << 1 : 0;
 		h -= g_Config.bDisplayCropTo16x9 ? 2 : 0;
-		video_cb(soft_bmp + offset, w, h, w << 2);
+		if (video_cb)
+			video_cb(soft_bmp + offset, w, h, w << 2);
     }
 	GPUCore GetGPUCore() override { return GPUCORE_SOFTWARE; }
 	const char *Ident() override { return "Software"; }
