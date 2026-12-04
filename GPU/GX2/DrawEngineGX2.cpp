@@ -146,11 +146,21 @@ void DrawEngineGX2::ClearFetchShaders(bool waitForGPU) {
 	fetchShaders_.clear();
 }
 
+static double g_gx2DecSec, g_gx2TexSec, g_gx2SwSec, g_gx2StateSec, g_gx2ShSec, g_gx2DrawSec;
+static uint32_t g_gx2SwVerts;
+
 void DrawEngineGX2::BeginFrame() {
 	DrawEngineCommon::BeginFrame();
+	gx2DrawStateValid_ = false;
+	gx2ShaderStateValid_ = false;
 	if (++diagFrames_ >= 120) {
-		NOTICE_LOG(Log::G3D, "GX2 draws in the last %d frames: %d hw, %d sw, %d clears, %d skipped", diagFrames_, diagHW_, diagSW_, diagClears_, diagSkipped_);
+		NOTICE_LOG(Log::G3D, "GX2 draws in the last %d frames: %d hw, %d sw (%u verts), %d clears, %d skipped | ms: dec %.1f tex %.1f sw %.1f st %.1f sh %.1f draw %.1f",
+			diagFrames_, diagHW_, diagSW_, g_gx2SwVerts, diagClears_, diagSkipped_,
+			g_gx2DecSec * 1000.0, g_gx2TexSec * 1000.0, g_gx2SwSec * 1000.0,
+			g_gx2StateSec * 1000.0, g_gx2ShSec * 1000.0, g_gx2DrawSec * 1000.0);
 		diagFrames_ = diagHW_ = diagSW_ = diagClears_ = diagSkipped_ = 0;
+		g_gx2DecSec = g_gx2TexSec = g_gx2SwSec = g_gx2StateSec = g_gx2ShSec = g_gx2DrawSec = 0.0;
+		g_gx2SwVerts = 0;
 	}
 	if (!invalidationCallbackInstalled_) {
 		draw_->SetInvalidationCallback(std::bind(&DrawEngineGX2::Invalidate, this, std::placeholders::_1));
@@ -160,6 +170,8 @@ void DrawEngineGX2::BeginFrame() {
 
 // thin3d drew something (or changed the target): the bound texture, viewport and scissor may be other ones now.
 void DrawEngineGX2::Invalidate(InvalidationCallbackFlags flags) {
+	gx2DrawStateValid_ = false;
+	gx2ShaderStateValid_ = false;
 	if (flags & InvalidationCallbackFlags::RENDER_PASS_STATE) {
 		gstate_c.Dirty(DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS);
 	}
@@ -397,33 +409,65 @@ void DrawEngineGX2::ApplyDrawState(int prim) {
 // Sets every register the draws depend on: thin3d's own draws in between change them.
 void DrawEngineGX2::ApplyDrawStateLate(bool applyStencilRef, uint8_t stencilRef) {
 	const State &s = state_;
+	const uint32_t curEpoch = native_->StateEpoch();
+	if (curEpoch != lastEpoch_) {
+		gx2DrawStateValid_ = false;
+		gx2ShaderStateValid_ = false;
+		lastEpoch_ = curEpoch;
+	}
 	if (gstate_c.IsDirty(DIRTY_VIEWPORTSCISSOR_STATE)) {
 		// Through thin3d, which flips the viewport and remembers both for its RestoreState.
 		draw_->SetViewport(viewport_);
 		draw_->SetScissorRect(scissor_[0], scissor_[1], scissor_[2], scissor_[3]);
+		// Update lastEpoch_ since SetViewport/SetScissorRect only set viewport/scissor.
+		lastEpoch_ = native_->StateEpoch();
 	}
 
-	GX2SetBlendControl(GX2_RENDER_TARGET_0, (GX2BlendMode)s.srcColor, (GX2BlendMode)s.dstColor, (GX2BlendCombineMode)s.eqColor,
-		TRUE, (GX2BlendMode)s.srcAlpha, (GX2BlendMode)s.dstAlpha, (GX2BlendCombineMode)s.eqAlpha);
-	GX2SetColorControl(GX2_LOGIC_OP_COPY, s.blendEnable ? 1 : 0, FALSE, TRUE);
-	GX2SetTargetChannelMasks((GX2ChannelMask)(s.colorMask & 0xF), (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0,
-		(GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0);
-	if (s.useBlendColor)
+	const bool force = !gx2DrawStateValid_;
+	if (force || s.srcColor != lastState_.srcColor || s.dstColor != lastState_.dstColor || s.eqColor != lastState_.eqColor ||
+		s.srcAlpha != lastState_.srcAlpha || s.dstAlpha != lastState_.dstAlpha || s.eqAlpha != lastState_.eqAlpha) {
+		GX2SetBlendControl(GX2_RENDER_TARGET_0, (GX2BlendMode)s.srcColor, (GX2BlendMode)s.dstColor, (GX2BlendCombineMode)s.eqColor,
+			TRUE, (GX2BlendMode)s.srcAlpha, (GX2BlendMode)s.dstAlpha, (GX2BlendCombineMode)s.eqAlpha);
+	}
+	if (force || s.blendEnable != lastState_.blendEnable) {
+		GX2SetColorControl(GX2_LOGIC_OP_COPY, s.blendEnable ? 1 : 0, FALSE, TRUE);
+	}
+	if (force || s.colorMask != lastState_.colorMask) {
+		GX2SetTargetChannelMasks((GX2ChannelMask)(s.colorMask & 0xF), (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0,
+			(GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0);
+	}
+	if (s.useBlendColor && (force || !lastState_.useBlendColor || memcmp(s.blendColor, lastState_.blendColor, sizeof(s.blendColor)) != 0)) {
 		GX2SetBlendConstantColor(s.blendColor[0], s.blendColor[1], s.blendColor[2], s.blendColor[3]);
-	GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
+	}
+	if (force) {
+		GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
+	}
 
 	const bool hasDepth = native_->TargetHasDepth();
-	GX2SetDepthStencilControl(s.depthTest && hasDepth, s.depthTest && s.depthWrite && hasDepth, (GX2CompareFunction)s.depthFunc,
-		s.stencilTest && hasDepth, FALSE,
-		(GX2CompareFunction)s.stencilFunc, (GX2StencilFunction)s.stencilPass, (GX2StencilFunction)s.stencilZFail, (GX2StencilFunction)s.stencilFail,
-		(GX2CompareFunction)s.stencilFunc, (GX2StencilFunction)s.stencilPass, (GX2StencilFunction)s.stencilZFail, (GX2StencilFunction)s.stencilFail);
+	if (force || hasDepth != lastTargetHasDepth_ ||
+		s.depthTest != lastState_.depthTest || s.depthWrite != lastState_.depthWrite || s.depthFunc != lastState_.depthFunc ||
+		s.stencilTest != lastState_.stencilTest || s.stencilFunc != lastState_.stencilFunc ||
+		s.stencilPass != lastState_.stencilPass || s.stencilZFail != lastState_.stencilZFail || s.stencilFail != lastState_.stencilFail) {
+		GX2SetDepthStencilControl(s.depthTest && hasDepth, s.depthTest && s.depthWrite && hasDepth, (GX2CompareFunction)s.depthFunc,
+			s.stencilTest && hasDepth, FALSE,
+			(GX2CompareFunction)s.stencilFunc, (GX2StencilFunction)s.stencilPass, (GX2StencilFunction)s.stencilZFail, (GX2StencilFunction)s.stencilFail,
+			(GX2CompareFunction)s.stencilFunc, (GX2StencilFunction)s.stencilPass, (GX2StencilFunction)s.stencilZFail, (GX2StencilFunction)s.stencilFail);
+	}
 	const uint8_t ref = applyStencilRef ? stencilRef : s.stencilRef;
-	GX2SetStencilMask(s.stencilCompareMask, s.stencilWriteMask, ref, s.stencilCompareMask, s.stencilWriteMask, ref);
+	if (force || s.stencilCompareMask != lastState_.stencilCompareMask || s.stencilWriteMask != lastState_.stencilWriteMask || ref != lastState_.stencilRef) {
+		GX2SetStencilMask(s.stencilCompareMask, s.stencilWriteMask, ref, s.stencilCompareMask, s.stencilWriteMask, ref);
+	}
 
-	// The PSP's front faces are counter-clockwise, like D3D11's and Vulkan's setup. GX2 decides the facing
-	// before the flipped viewport, so the winding is the PSP's own (with CW, every culled 3D draw lost its
-	// front faces: Castlevania's scenery vanished and the characters were drawn inside out).
-	GX2SetCullOnlyControl(GX2_FRONT_FACE_CCW, s.cullEnable && s.cullFront, s.cullEnable && !s.cullFront);
+	if (force || s.cullEnable != lastState_.cullEnable || s.cullFront != lastState_.cullFront) {
+		// The PSP's front faces are counter-clockwise, like D3D11's and Vulkan's setup. GX2 decides the facing
+		// before the flipped viewport, so the winding is the PSP's own.
+		GX2SetCullOnlyControl(GX2_FRONT_FACE_CCW, s.cullEnable && s.cullFront, s.cullEnable && !s.cullFront);
+	}
+
+	lastState_ = s;
+	lastState_.stencilRef = ref;
+	lastTargetHasDepth_ = hasDepth;
+	gx2DrawStateValid_ = true;
 
 	gstate_c.Clean(DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_DEPTHSTENCIL_STATE | DIRTY_RASTER_STATE | DIRTY_BLEND_STATE);
 	gstate_c.Dirty(dirtyRequiresRecheck_);
@@ -435,20 +479,34 @@ bool DrawEngineGX2::DrawNative(GX2VertexShaderObj *vs, void *fsPtr, GX2FetchShad
 	if (!fetch || vertsSize <= 0 || count <= 0)
 		return false;
 
-	uint8_t *v = native_->AllocScratch(vertsSize, GX2_VERTEX_BUFFER_ALIGNMENT);
+	const int alignedVertsSize = (vertsSize + 63) & ~63;
+	const int indsSize = inds ? count * (int)sizeof(u16) : 0;
+	const int totalSize = inds ? (alignedVertsSize + indsSize) : vertsSize;
+	uint8_t *v = native_->AllocScratch(totalSize, GX2_VERTEX_BUFFER_ALIGNMENT);
 	memcpy(v, verts, vertsSize);
-	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, v, (uint32_t)vertsSize);
 	uint16_t *ind = nullptr;
 	if (inds) {
-		ind = (uint16_t *)native_->AllocScratch(count * sizeof(u16), 64);
-		memcpy(ind, inds, count * sizeof(u16));
-		GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, ind, (uint32_t)(count * sizeof(u16)));
+		ind = (uint16_t *)(v + alignedVertsSize);
+		memcpy(ind, inds, indsSize);
 	}
+	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, v, (uint32_t)totalSize);
 
-	GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_BLOCK);
-	GX2SetFetchShader(fetch);
-	GX2SetVertexShader(vs->shader);
-	GX2SetPixelShader(fs->shader);
+	const bool force = !gx2ShaderStateValid_;
+	if (force) {
+		GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_BLOCK);
+	}
+	if (force || fetch != lastNativeFetch_) {
+		GX2SetFetchShader(fetch);
+		lastNativeFetch_ = fetch;
+	}
+	if (force || vs != lastNativeVS_) {
+		GX2SetVertexShader(vs->shader);
+		lastNativeVS_ = vs;
+	}
+	if (force || fsPtr != lastNativeFS_) {
+		GX2SetPixelShader(fs->shader);
+		lastNativeFS_ = fsPtr;
+	}
 	shaderManager_->BindUniforms(native_, vs, fs);
 	for (int i = 0; i < 3; i++) {
 		const int loc = fs->samplerLocation[i];
@@ -456,11 +514,16 @@ bool DrawEngineGX2::DrawNative(GX2VertexShaderObj *vs, void *fsPtr, GX2FetchShad
 			continue;
 		const GX2Texture *tex = native_->BoundTexture(kSlotForSampler[i]);
 		const GX2Sampler *sampler = native_->BoundSampler(kSlotForSampler[i]);
-		if (tex)
+		if (tex && (force || tex != lastNativeTex_[i])) {
 			GX2SetPixelTexture(tex, loc);
-		if (sampler)
+			lastNativeTex_[i] = tex;
+		}
+		if (sampler && (force || sampler != lastNativeSampler_[i])) {
 			GX2SetPixelSampler(sampler, loc);
+			lastNativeSampler_[i] = sampler;
+		}
 	}
+	gx2ShaderStateValid_ = true;
 
 	GX2SetAttribBuffer(0, (uint32_t)vertsSize, (uint32_t)stride, v);
 	if (ind) {
@@ -594,8 +657,11 @@ void DrawEngineGX2::Flush() {
 		}
 	} else {
 		PROFILE_LABEL("soft");
+		const double t0 = time_now_d();
 		DecodeVerts(dec_, decoded_);
 		int vertexCount = DecodeInds();
+		const double t1 = time_now_d();
+		g_gx2DecSec += t1 - t0;
 
 		bool hasColor = (lastVType_ & GE_VTYPE_COL_MASK) != GE_VTYPE_COL_NONE;
 		if (gstate.isModeThrough()) {
@@ -615,6 +681,7 @@ void DrawEngineGX2::Flush() {
 			DepthRasterPredecoded(prim, decoded_, numDecodedVerts_, dec_, vertexCount);
 		}
 
+		const double t2 = time_now_d();
 		bool textureNeedsApply = false;
 		TextureApplyResult textureResult;
 		if (gstate_c.IsDirty(DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS) && !gstate.isModeClear() && gstate.isTextureMapEnabled()) {
@@ -625,6 +692,8 @@ void DrawEngineGX2::Flush() {
 		} else if (gstate.getTextureAddress(0) == (gstate.getFrameBufRawAddress() | 0x04000000)) {
 			gstate_c.Dirty(DIRTY_TEXTURE_IMAGE);
 		}
+		const double t3 = time_now_d();
+		g_gx2TexSec += t3 - t2;
 
 		SoftwareTransformResult result{};
 		SoftwareTransformParams params{};
@@ -638,6 +707,8 @@ void DrawEngineGX2::Flush() {
 		params.trianglesReversed = BatchTrianglesReversed();
 
 		const SoftwareTransformAction action = RunSoftwareTransform(params, prim, dec_->VertexType(), dec_->GetDecVtxFmt(), numDecodedVerts_, VERTEX_BUFFER_MAX, vertexCount, inds, RemainingIndices(inds), &result);
+		const double t4 = time_now_d();
+		g_gx2SwSec += t4 - t3;
 
 		if (textureNeedsApply) {
 			textureCache_->ApplySampler(textureResult, clipInfoFlags_ & ClipInfoFlags::FlatZ, result.pixelMapped);
@@ -645,6 +716,8 @@ void DrawEngineGX2::Flush() {
 
 		ApplyDrawState(prim);
 		ApplyDrawStateLate(result.setStencil, result.stencilValue);
+		const double t5 = time_now_d();
+		g_gx2StateSec += t5 - t4;
 
 		static int swLogged = 0;
 		if (g_gx2FlushLog >= 6000)
@@ -669,6 +742,7 @@ void DrawEngineGX2::Flush() {
 		}
 
 		if (action == SW_DRAW_INDEXED) {
+			const double t6 = time_now_d();
 			GX2VertexShaderObj *vshader;
 			GX2FragmentShaderObj *fshader;
 			shaderManager_->GetShaders(prim, dec_->VertexType(), &vshader, &fshader, pipelineState_, false, clipInfoFlags_);
@@ -678,11 +752,15 @@ void DrawEngineGX2::Flush() {
 				goto bail;
 			}
 			shaderManager_->UpdateUniforms(framebufferManager_->UseBufferedRendering(), result.pixelMapped);
+			const double t7 = time_now_d();
+			g_gx2ShSec += t7 - t6;
 
 			GX2FetchShader *fetch = GetFetchShader(vshader, dec_->GetDecVtxFmt(), true);
 			const int stride = sizeof(TransformedVertex);
 			diagSW_++;
+			g_gx2SwVerts += result.drawIndexCount;
 			DrawNative(vshader, fshader, fetch, prim, result.drawBuffer, result.drawVertexCount * stride, stride, inds, result.drawIndexCount);
+			g_gx2DrawSec += time_now_d() - t7;
 			gpuStats.perFrame.numVertsDrawn += result.drawIndexCount;
 		} else if (action == SW_CLEAR) {
 			u32 clearColor = result.color;

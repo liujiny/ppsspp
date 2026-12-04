@@ -26,6 +26,7 @@
 #include "Core/MIPS/IR/IRNativeCommon.h"
 #include "Core/MIPS/JitCommon/JitState.h"
 #include "Core/MIPS/JitCommon/JitCommon.h"
+#include "Core/MIPS/PPC/PpcIRRegCache.h"
 
 namespace MIPSComp {
 
@@ -58,7 +59,7 @@ private:
 	void CompIR_Compare(IRInst inst) override;
 	void CompIR_CondAssign(IRInst inst) override;
 	void CompIR_CondStore(IRInst inst) override { CompIR_Generic(inst); }
-	void CompIR_Div(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_Div(IRInst inst) override;
 	void CompIR_Exit(IRInst inst) override;
 	void CompIR_ExitIf(IRInst inst) override;
 	void CompIR_FArith(IRInst inst) override;
@@ -109,6 +110,7 @@ private:
 	void LoadDowncount();
 
 	JitOptions &jo;
+	PpcIRRegCache regs_;
 
 	const u8 *outerLoop_ = nullptr;
 	const u8 *outerLoopPCInR3_ = nullptr;
@@ -118,6 +120,7 @@ private:
 
 	int jitStartOffset_ = 0;
 	int compilingBlockNum_ = -1;
+	u32 compilingStartPC_ = 0;
 	// Set when the last IR instruction went through the interpreter (CompIR_Generic).
 	bool lastGeneric_ = false;
 	int logBlocks_ = 0;

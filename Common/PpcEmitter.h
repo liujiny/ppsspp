@@ -120,6 +120,8 @@ public:
 	void MULLW(PpcReg rd, PpcReg ra, PpcReg rb) { XOForm(rd, ra, rb, 235); }
 	void MULHW(PpcReg rd, PpcReg ra, PpcReg rb) { XOForm(rd, ra, rb, 75); }
 	void MULHWU(PpcReg rd, PpcReg ra, PpcReg rb) { XOForm(rd, ra, rb, 11); }
+	void DIVW(PpcReg rd, PpcReg ra, PpcReg rb) { XOForm(rd, ra, rb, 491); }
+	void DIVWU(PpcReg rd, PpcReg ra, PpcReg rb) { XOForm(rd, ra, rb, 459); }
 	// Carrying adds and subtracts, for 64-bit HI:LO.
 	void ADDC(PpcReg rd, PpcReg ra, PpcReg rb) { XOForm(rd, ra, rb, 10); }
 	void ADDE(PpcReg rd, PpcReg ra, PpcReg rb) { XOForm(rd, ra, rb, 138); }
@@ -156,6 +158,9 @@ public:
 	void RLWNM(PpcReg ra, PpcReg rs, PpcReg rb, int mb, int me) {
 		Write32((23u << 26) | (rs << 21) | (ra << 16) | (rb << 11) | ((mb & 31) << 6) | ((me & 31) << 1));
 	}
+	void RLWIMI(PpcReg ra, PpcReg rs, int sh, int mb, int me) {
+		Write32((20u << 26) | (rs << 21) | (ra << 16) | ((sh & 31) << 11) | ((mb & 31) << 6) | ((me & 31) << 1));
+	}
 	void SLWI(PpcReg ra, PpcReg rs, int n) { RLWINM(ra, rs, n, 0, 31 - n); }
 	void SRWI(PpcReg ra, PpcReg rs, int n) { RLWINM(ra, rs, 32 - n, n, 31); }
 	void ROTRWI(PpcReg ra, PpcReg rs, int n) { RLWINM(ra, rs, 32 - n, 0, 31); }
@@ -187,6 +192,12 @@ public:
 	void FSUBS(PpcFReg fd, PpcFReg fa, PpcFReg fb) { Write32((59u << 26) | ((u32)fd << 21) | ((u32)fa << 16) | ((u32)fb << 11) | (20 << 1)); }
 	void FDIVS(PpcFReg fd, PpcFReg fa, PpcFReg fb) { Write32((59u << 26) | ((u32)fd << 21) | ((u32)fa << 16) | ((u32)fb << 11) | (18 << 1)); }
 	void FMULS(PpcFReg fd, PpcFReg fa, PpcFReg fc) { Write32((59u << 26) | ((u32)fd << 21) | ((u32)fa << 16) | ((u32)fc << 6) | (25 << 1)); }
+	void FMADDS(PpcFReg fd, PpcFReg fa, PpcFReg fc, PpcFReg fb) { Write32((59u << 26) | ((u32)fd << 21) | ((u32)fa << 16) | ((u32)fb << 11) | ((u32)fc << 6) | (29 << 1)); }
+	void FMSUBS(PpcFReg fd, PpcFReg fa, PpcFReg fc, PpcFReg fb) { Write32((59u << 26) | ((u32)fd << 21) | ((u32)fa << 16) | ((u32)fb << 11) | ((u32)fc << 6) | (28 << 1)); }
+	void FMR(PpcFReg fd, PpcFReg fb) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fb << 11) | (72 << 1)); }
+	void FNEG(PpcFReg fd, PpcFReg fb) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fb << 11) | (40 << 1)); }
+	void FABS(PpcFReg fd, PpcFReg fb) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fb << 11) | (264 << 1)); }
+	void FCTIWZ(PpcFReg fd, PpcFReg fb) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fb << 11) | (15 << 1)); }
 	// Unordered compare into a CR field: LT, GT, EQ, UN.
 	void FCMPU(PpcFReg fa, PpcFReg fb, int cr = 0) { Write32((63u << 26) | ((u32)cr << 23) | ((u32)fa << 16) | ((u32)fb << 11)); }
 

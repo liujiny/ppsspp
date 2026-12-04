@@ -49,9 +49,11 @@ static constexpr int MIN_BLOCK_EXIT_LEN = 4;
 // Room for the li/lis+ori of a PC and a b, which is what InvalidateBlock writes.
 static constexpr int MIN_BLOCK_NORMAL_LEN = 12;
 
-// Stack frame of the dispatcher: back chain, LR save word for callees, r14-r31.
+// Stack frame of the dispatcher: back chain, LR save word for callees, r14-r31, f14-f31, 8-byte temp.
 static constexpr int SAVED_GPRS = 32 - 14;
-static constexpr int FRAME_SIZE = (8 + SAVED_GPRS * 4 + 15) & ~15;
+static constexpr int SAVED_FPRS = 32 - 14;
+static constexpr int FPR_SAVE_OFFSET = 8 + SAVED_GPRS * 4;
+static constexpr int FRAME_SIZE = (FPR_SAVE_OFFSET + SAVED_FPRS * 8 + 8 + 15) & ~15;
 
 static_assert(offsetof(MIPSState, downcount) < 0x8000, "downcount must be reachable by d-form");
 static_assert(offsetof(MIPSState, pc) < 0x8000, "pc must be reachable by d-form");
@@ -71,12 +73,14 @@ static int NativeCodeSpaceSize() {
 	return size;
 }
 
-PpcJitBackend::PpcJitBackend(JitOptions &jitopt) : jo(jitopt) {
+PpcJitBackend::PpcJitBackend(JitOptions &jitopt) : jo(jitopt), regs_(&jitopt) {
 	jo.enablePointerify = false;
 	jo.optimizeForInterpreter = false;
-	jo.useStaticAlloc = false;
+	jo.useStaticAlloc = true;
 	// A checked entry at the start of each block.
 	jo.useBackJump = false;
+
+	regs_.Init(this);
 
 	int size = NativeCodeSpaceSize();
 	AllocCodeSpace(size);
@@ -121,12 +125,15 @@ void PpcJitBackend::GenerateFixedCode(MIPSState *mipsState) {
 	STWU(R_SP, R_SP, -FRAME_SIZE);
 	STW(R0, R_SP, FRAME_SIZE + 4);
 	STMW(R14, R_SP, 8);
+	for (int f = 14; f < 32; ++f)
+		STFD((PpcFReg)f, R_SP, FPR_SAVE_OFFSET + (f - 14) * 8);
 
 	MOVI2R(MEMBASEREG, (u32)(uintptr_t)mipsState->space->base);
 	MOVI2R(CTXREG, (u32)(uintptr_t)mipsState);
 	MOVI2R(JITBASEREG, (u32)(uintptr_t)GetBasePtr());
 
 	LoadDowncount();
+	regs_.EmitLoadStaticRegisters();
 	LWZ(SCRATCH1, CTXREG, (s16)offsetof(MIPSState, pc));
 
 	outerLoopPCInR3_ = GetCodePtr();
@@ -134,8 +141,10 @@ void PpcJitBackend::GenerateFixedCode(MIPSState *mipsState) {
 	outerLoop_ = GetCodePtr();
 	// Advance can change the downcount (or thread), so must save/restore around it.
 	SaveDowncount();
+	regs_.EmitSaveStaticRegisters();
 	MR(R3, CTXREG);
 	QuickCallFunction((const void *)&CoreTiming::Advance);
+	regs_.EmitLoadStaticRegisters();
 	LoadDowncount();
 
 	dispatcherCheckCoreState_ = GetCodePtr();
@@ -188,6 +197,9 @@ void PpcJitBackend::GenerateFixedCode(MIPSState *mipsState) {
 	const u8 *quitLoop = GetCodePtr();
 	SetJumpTarget(badCoreState);
 	SaveDowncount();
+	regs_.EmitSaveStaticRegisters();
+	for (int f = 14; f < 32; ++f)
+		LFD((PpcFReg)f, R_SP, FPR_SAVE_OFFSET + (f - 14) * 8);
 	LMW(R14, R_SP, 8);
 	LWZ(R0, R_SP, FRAME_SIZE + 4);
 	MTLR(R0);
@@ -353,10 +365,13 @@ bool PpcJitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *instr
 	const u8 *blockStart = GetCodePointer();
 	SetBlockEntry(block_num, startPC, (int)GetOffset(blockStart));
 	compilingBlockNum_ = block_num;
+	compilingStartPC_ = startPC;
 
 	std::vector<const u8 *> &addresses = irAddresses_;
 	addresses.clear();
+	regs_.Start(startPC, instructions, count);
 	for (int i = 0; i < count; ++i) {
+		regs_.SetIRIndex(i);
 		addresses.push_back(GetCodePtr());
 		CompileInst(instructions[i]);
 
@@ -403,7 +418,8 @@ void PpcJitBackend::WriteConstExit(uint32_t pc) {
 
 	int exitStart = (int)GetOffset(GetCodePointer());
 	if (block_num >= 0 && jo.enableBlocklink && nativeBlock && nativeBlock->checkedOffset != 0) {
-		B(GetBasePtr() + nativeBlock->checkedOffset);
+		int targetOffset = (pc > compilingStartPC_ && nativeBlock->entryOffset != 0) ? nativeBlock->entryOffset : nativeBlock->checkedOffset;
+		B(GetBasePtr() + targetOffset);
 	} else {
 		MOVI2R(SCRATCH1, pc);
 		QuickJ(dispatcherPCInR3_);
@@ -478,15 +494,18 @@ bool PpcJitBackend::DescribeCodePtr(const u8 *ptr, std::string &name) const {
 // The slow way: run the one instruction in the IR interpreter.
 void PpcJitBackend::CompIR_Generic(IRInst inst) {
 	lastGeneric_ = true;
+	regs_.FlushAll();
 	uint64_t value;
 	memcpy(&value, &inst, sizeof(inst));
 
 	SaveDowncount();
+	regs_.EmitSaveStaticRegisters();
 	// A u64 argument goes in r3:r4, high word first.
 	MOVI2R(R3, (u32)(value >> 32));
 	MOVI2R(R4, (u32)value);
 	MOVI2R(R5, (u32)(uintptr_t)mips_);
 	QuickCallFunction((const void *)&DoIRInst);
+	regs_.EmitLoadStaticRegisters();
 	LoadDowncount();
 
 	// We only need to check the return value if it's a potential exit.
@@ -499,11 +518,11 @@ void PpcJitBackend::CompIR_Generic(IRInst inst) {
 void PpcJitBackend::CompIR_Basic(IRInst inst) {
 	switch (inst.op) {
 	case IROp::SetConst:
-		MOVI2R(SCRATCH1, inst.constant);
-		StoreGPR(SCRATCH1, inst.dest);
+		regs_.SetGPRImm(inst.dest, inst.constant);
 		break;
 
 	case IROp::SetConstF:
+		regs_.DiscardFPR(inst.dest);
 		MOVI2R(SCRATCH1, inst.constant);
 		StoreFPRBits(SCRATCH1, inst.dest);
 		break;
@@ -513,9 +532,16 @@ void PpcJitBackend::CompIR_Basic(IRInst inst) {
 		break;
 
 	case IROp::SetPC:
-		LoadGPR(SCRATCH1, inst.src1);
-		STW(SCRATCH1, CTXREG, (s16)offsetof(MIPSState, pc));
+	{
+		if (regs_.IsGPRImm(inst.src1)) {
+			MOVI2R(SCRATCH1, regs_.GetGPRImm(inst.src1));
+			STW(SCRATCH1, CTXREG, (s16)offsetof(MIPSState, pc));
+		} else {
+			PpcReg s1 = regs_.MapGPR(inst.src1);
+			STW(s1, CTXREG, (s16)offsetof(MIPSState, pc));
+		}
 		break;
+	}
 
 	case IROp::SetPCConst:
 		MOVI2R(SCRATCH1, inst.constant);
@@ -532,30 +558,75 @@ void PpcJitBackend::CompIR_Arith(IRInst inst) {
 	switch (inst.op) {
 	case IROp::Add:
 	case IROp::Sub:
-		LoadGPR(SCRATCH1, inst.src1);
-		LoadGPR(SCRATCH2, inst.src2);
+	{
+		if (regs_.IsGPRImm(inst.src1) && regs_.IsGPRImm(inst.src2)) {
+			u32 a = regs_.GetGPRImm(inst.src1);
+			u32 b = regs_.GetGPRImm(inst.src2);
+			regs_.SetGPRImm(inst.dest, inst.op == IROp::Add ? a + b : a - b);
+			break;
+		}
+		if (inst.op == IROp::Add && regs_.IsGPRImm(inst.src2)) {
+			s32 c = (s32)regs_.GetGPRImm(inst.src2);
+			PpcReg s1 = regs_.MapGPR(inst.src1);
+			regs_.SpillLockGPR(inst.src1);
+			PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+			ADDI32(d, s1, c);
+			break;
+		}
+		if (inst.op == IROp::Add && regs_.IsGPRImm(inst.src1)) {
+			s32 c = (s32)regs_.GetGPRImm(inst.src1);
+			PpcReg s2 = regs_.MapGPR(inst.src2);
+			regs_.SpillLockGPR(inst.src2);
+			PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+			ADDI32(d, s2, c);
+			break;
+		}
+		if (inst.op == IROp::Sub && regs_.IsGPRImm(inst.src2)) {
+			s32 c = -(s32)regs_.GetGPRImm(inst.src2);
+			PpcReg s1 = regs_.MapGPR(inst.src1);
+			regs_.SpillLockGPR(inst.src1);
+			PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+			ADDI32(d, s1, c);
+			break;
+		}
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		PpcReg s2 = regs_.MapGPR(inst.src2);
+		regs_.SpillLockGPR(inst.src1, inst.src2);
+		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
 		if (inst.op == IROp::Add)
-			ADD(SCRATCH1, SCRATCH1, SCRATCH2);
+			ADD(d, s1, s2);
 		else
-			SUB(SCRATCH1, SCRATCH1, SCRATCH2);
-		StoreGPR(SCRATCH1, inst.dest);
+			SUB(d, s1, s2);
 		break;
+	}
 
 	case IROp::AddConst:
 	case IROp::SubConst:
 	{
-		LoadGPR(SCRATCH1, inst.src1);
 		s32 c = inst.op == IROp::AddConst ? (s32)inst.constant : -(s32)inst.constant;
-		ADDI32(SCRATCH1, SCRATCH1, c);
-		StoreGPR(SCRATCH1, inst.dest);
+		if (regs_.IsGPRImm(inst.src1)) {
+			regs_.SetGPRImm(inst.dest, regs_.GetGPRImm(inst.src1) + (u32)c);
+			break;
+		}
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		regs_.SpillLockGPR(inst.src1);
+		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+		ADDI32(d, s1, c);
 		break;
 	}
 
 	case IROp::Neg:
-		LoadGPR(SCRATCH1, inst.src1);
-		NEG(SCRATCH1, SCRATCH1);
-		StoreGPR(SCRATCH1, inst.dest);
+	{
+		if (regs_.IsGPRImm(inst.src1)) {
+			regs_.SetGPRImm(inst.dest, (u32)-(s32)regs_.GetGPRImm(inst.src1));
+			break;
+		}
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		regs_.SpillLockGPR(inst.src1);
+		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+		NEG(d, s1);
 		break;
+	}
 
 	default:
 		CompIR_Generic(inst);
@@ -568,56 +639,98 @@ void PpcJitBackend::CompIR_Logic(IRInst inst) {
 	case IROp::And:
 	case IROp::Or:
 	case IROp::Xor:
-		LoadGPR(SCRATCH1, inst.src1);
-		LoadGPR(SCRATCH2, inst.src2);
+	{
+		if (regs_.IsGPRImm(inst.src1) && regs_.IsGPRImm(inst.src2)) {
+			u32 a = regs_.GetGPRImm(inst.src1);
+			u32 b = regs_.GetGPRImm(inst.src2);
+			u32 r = inst.op == IROp::And ? (a & b) : (inst.op == IROp::Or ? (a | b) : (a ^ b));
+			regs_.SetGPRImm(inst.dest, r);
+			break;
+		}
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		PpcReg s2 = regs_.MapGPR(inst.src2);
+		regs_.SpillLockGPR(inst.src1, inst.src2);
+		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
 		if (inst.op == IROp::And)
-			AND(SCRATCH1, SCRATCH1, SCRATCH2);
+			AND(d, s1, s2);
 		else if (inst.op == IROp::Or)
-			OR(SCRATCH1, SCRATCH1, SCRATCH2);
+			OR(d, s1, s2);
 		else
-			XOR(SCRATCH1, SCRATCH1, SCRATCH2);
-		StoreGPR(SCRATCH1, inst.dest);
+			XOR(d, s1, s2);
 		break;
+	}
 
 	case IROp::AndConst:
-		LoadGPR(SCRATCH1, inst.src1);
+	{
+		if (regs_.IsGPRImm(inst.src1)) {
+			regs_.SetGPRImm(inst.dest, regs_.GetGPRImm(inst.src1) & inst.constant);
+			break;
+		}
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		regs_.SpillLockGPR(inst.src1);
+		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
 		if ((inst.constant & 0xFFFF0000) == 0) {
-			ANDI_(SCRATCH1, SCRATCH1, (u16)inst.constant);
+			ANDI_(d, s1, (u16)inst.constant);
 		} else if ((inst.constant & 0x0000FFFF) == 0) {
-			ANDIS_(SCRATCH1, SCRATCH1, (u16)(inst.constant >> 16));
+			ANDIS_(d, s1, (u16)(inst.constant >> 16));
 		} else {
 			MOVI2R(SCRATCH2, inst.constant);
-			AND(SCRATCH1, SCRATCH1, SCRATCH2);
+			AND(d, s1, SCRATCH2);
 		}
-		StoreGPR(SCRATCH1, inst.dest);
 		break;
+	}
 
 	case IROp::OrConst:
 	case IROp::XorConst:
 	{
-		LoadGPR(SCRATCH1, inst.src1);
+		if (regs_.IsGPRImm(inst.src1)) {
+			u32 a = regs_.GetGPRImm(inst.src1);
+			regs_.SetGPRImm(inst.dest, inst.op == IROp::OrConst ? (a | inst.constant) : (a ^ inst.constant));
+			break;
+		}
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		regs_.SpillLockGPR(inst.src1);
+		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
 		const u16 lo = (u16)inst.constant;
 		const u16 hi = (u16)(inst.constant >> 16);
 		if (inst.op == IROp::OrConst) {
-			if (lo)
-				ORI(SCRATCH1, SCRATCH1, lo);
-			if (hi)
-				ORIS(SCRATCH1, SCRATCH1, hi);
+			if (lo && hi) {
+				ORI(d, s1, lo);
+				ORIS(d, d, hi);
+			} else if (lo) {
+				ORI(d, s1, lo);
+			} else if (hi) {
+				ORIS(d, s1, hi);
+			} else if (d != s1) {
+				MR(d, s1);
+			}
 		} else {
-			if (lo)
-				XORI(SCRATCH1, SCRATCH1, lo);
-			if (hi)
-				XORIS(SCRATCH1, SCRATCH1, hi);
+			if (lo && hi) {
+				XORI(d, s1, lo);
+				XORIS(d, d, hi);
+			} else if (lo) {
+				XORI(d, s1, lo);
+			} else if (hi) {
+				XORIS(d, s1, hi);
+			} else if (d != s1) {
+				MR(d, s1);
+			}
 		}
-		StoreGPR(SCRATCH1, inst.dest);
 		break;
 	}
 
 	case IROp::Not:
-		LoadGPR(SCRATCH1, inst.src1);
-		NOT(SCRATCH1, SCRATCH1);
-		StoreGPR(SCRATCH1, inst.dest);
+	{
+		if (regs_.IsGPRImm(inst.src1)) {
+			regs_.SetGPRImm(inst.dest, ~regs_.GetGPRImm(inst.src1));
+			break;
+		}
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		regs_.SpillLockGPR(inst.src1);
+		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+		NOT(d, s1);
 		break;
+	}
 
 	default:
 		CompIR_Generic(inst);
@@ -628,20 +741,37 @@ void PpcJitBackend::CompIR_Logic(IRInst inst) {
 void PpcJitBackend::CompIR_Assign(IRInst inst) {
 	switch (inst.op) {
 	case IROp::Mov:
-		LoadGPR(SCRATCH1, inst.src1);
-		StoreGPR(SCRATCH1, inst.dest);
+		if (regs_.IsGPRImm(inst.src1)) {
+			regs_.SetGPRImm(inst.dest, regs_.GetGPRImm(inst.src1));
+		} else {
+			PpcReg s1 = regs_.MapGPR(inst.src1);
+			regs_.SpillLockGPR(inst.src1);
+			PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+			if (d != s1)
+				MR(d, s1);
+		}
 		break;
 
 	case IROp::Ext8to32:
-		LoadGPR(SCRATCH1, inst.src1);
-		EXTSB(SCRATCH1, SCRATCH1);
-		StoreGPR(SCRATCH1, inst.dest);
+		if (regs_.IsGPRImm(inst.src1)) {
+			regs_.SetGPRImm(inst.dest, (u32)(s32)(s8)regs_.GetGPRImm(inst.src1));
+		} else {
+			PpcReg s1 = regs_.MapGPR(inst.src1);
+			regs_.SpillLockGPR(inst.src1);
+			PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+			EXTSB(d, s1);
+		}
 		break;
 
 	case IROp::Ext16to32:
-		LoadGPR(SCRATCH1, inst.src1);
-		EXTSH(SCRATCH1, SCRATCH1);
-		StoreGPR(SCRATCH1, inst.dest);
+		if (regs_.IsGPRImm(inst.src1)) {
+			regs_.SetGPRImm(inst.dest, (u32)(s32)(s16)regs_.GetGPRImm(inst.src1));
+		} else {
+			PpcReg s1 = regs_.MapGPR(inst.src1);
+			regs_.SpillLockGPR(inst.src1);
+			PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+			EXTSH(d, s1);
+		}
 		break;
 
 	default:
@@ -653,10 +783,18 @@ void PpcJitBackend::CompIR_Assign(IRInst inst) {
 void PpcJitBackend::CompIR_Bits(IRInst inst) {
 	switch (inst.op) {
 	case IROp::Clz:
-		LoadGPR(SCRATCH1, inst.src1);
-		CNTLZW(SCRATCH1, SCRATCH1);
-		StoreGPR(SCRATCH1, inst.dest);
+	{
+		if (regs_.IsGPRImm(inst.src1)) {
+			u32 v = regs_.GetGPRImm(inst.src1);
+			regs_.SetGPRImm(inst.dest, v == 0 ? 32 : (u32)__builtin_clz(v));
+			break;
+		}
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		regs_.SpillLockGPR(inst.src1);
+		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+		CNTLZW(d, s1);
 		break;
+	}
 
 	default:
 		CompIR_Generic(inst);
@@ -670,23 +808,36 @@ void PpcJitBackend::CompIR_Shift(IRInst inst) {
 	case IROp::Shr:
 	case IROp::Sar:
 	case IROp::Ror:
-		LoadGPR(SCRATCH1, inst.src1);
-		LoadGPR(SCRATCH2, inst.src2);
-		// MIPS only uses the low 5 bits; slw and friends use 6.
-		ANDI_(SCRATCH2, SCRATCH2, 31);
-		if (inst.op == IROp::Shl) {
-			SLW(SCRATCH1, SCRATCH1, SCRATCH2);
-		} else if (inst.op == IROp::Shr) {
-			SRW(SCRATCH1, SCRATCH1, SCRATCH2);
-		} else if (inst.op == IROp::Sar) {
-			SRAW(SCRATCH1, SCRATCH1, SCRATCH2);
-		} else {
-			// Rotate right by n is rotate left by 32 - n, and rlwnm only looks at 5 bits.
-			SUBFIC(SCRATCH2, SCRATCH2, 32);
-			RLWNM(SCRATCH1, SCRATCH1, SCRATCH2, 0, 31);
+	{
+		if (regs_.IsGPRImm(inst.src1) && regs_.IsGPRImm(inst.src2)) {
+			u32 a = regs_.GetGPRImm(inst.src1);
+			int n = regs_.GetGPRImm(inst.src2) & 31;
+			u32 res = 0;
+			if (inst.op == IROp::Shl) res = a << n;
+			else if (inst.op == IROp::Shr) res = a >> n;
+			else if (inst.op == IROp::Sar) res = (u32)((s32)a >> n);
+			else res = n == 0 ? a : ((a >> n) | (a << (32 - n)));
+			regs_.SetGPRImm(inst.dest, res);
+			break;
 		}
-		StoreGPR(SCRATCH1, inst.dest);
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		PpcReg s2 = regs_.MapGPR(inst.src2);
+		regs_.SpillLockGPR(inst.src1, inst.src2);
+		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+		// MIPS only uses the low 5 bits; slw and friends use 6.
+		ANDI_(SCRATCH2, s2, 31);
+		if (inst.op == IROp::Shl) {
+			SLW(d, s1, SCRATCH2);
+		} else if (inst.op == IROp::Shr) {
+			SRW(d, s1, SCRATCH2);
+		} else if (inst.op == IROp::Sar) {
+			SRAW(d, s1, SCRATCH2);
+		} else {
+			SUBFIC(SCRATCH2, SCRATCH2, 32);
+			RLWNM(d, s1, SCRATCH2, 0, 31);
+		}
 		break;
+	}
 
 	case IROp::ShlImm:
 	case IROp::ShrImm:
@@ -694,18 +845,31 @@ void PpcJitBackend::CompIR_Shift(IRInst inst) {
 	case IROp::RorImm:
 	{
 		const int n = inst.src2 & 31;
-		LoadGPR(SCRATCH1, inst.src1);
+		if (regs_.IsGPRImm(inst.src1)) {
+			u32 a = regs_.GetGPRImm(inst.src1);
+			u32 res = 0;
+			if (inst.op == IROp::ShlImm) res = a << n;
+			else if (inst.op == IROp::ShrImm) res = a >> n;
+			else if (inst.op == IROp::SarImm) res = (u32)((s32)a >> n);
+			else res = n == 0 ? a : ((a >> n) | (a << (32 - n)));
+			regs_.SetGPRImm(inst.dest, res);
+			break;
+		}
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		regs_.SpillLockGPR(inst.src1);
+		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
 		if (n != 0) {
 			if (inst.op == IROp::ShlImm)
-				SLWI(SCRATCH1, SCRATCH1, n);
+				SLWI(d, s1, n);
 			else if (inst.op == IROp::ShrImm)
-				SRWI(SCRATCH1, SCRATCH1, n);
+				SRWI(d, s1, n);
 			else if (inst.op == IROp::SarImm)
-				SRAWI(SCRATCH1, SCRATCH1, n);
+				SRAWI(d, s1, n);
 			else
-				ROTRWI(SCRATCH1, SCRATCH1, n);
+				ROTRWI(d, s1, n);
+		} else if (d != s1) {
+			MR(d, s1);
 		}
-		StoreGPR(SCRATCH1, inst.dest);
 		break;
 	}
 
@@ -719,31 +883,51 @@ void PpcJitBackend::CompIR_Compare(IRInst inst) {
 	switch (inst.op) {
 	case IROp::Slt:
 	case IROp::SltU:
-		LoadGPR(SCRATCH1, inst.src1);
-		LoadGPR(SCRATCH2, inst.src2);
+	{
+		if (regs_.IsGPRImm(inst.src1) && regs_.IsGPRImm(inst.src2)) {
+			u32 a = regs_.GetGPRImm(inst.src1);
+			u32 b = regs_.GetGPRImm(inst.src2);
+			regs_.SetGPRImm(inst.dest, inst.op == IROp::Slt ? ((s32)a < (s32)b ? 1 : 0) : (a < b ? 1 : 0));
+			return;
+		}
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		PpcReg s2 = regs_.MapGPR(inst.src2);
 		if (inst.op == IROp::Slt)
-			CMPW(SCRATCH1, SCRATCH2);
+			CMPW(s1, s2);
 		else
-			CMPLW(SCRATCH1, SCRATCH2);
+			CMPLW(s1, s2);
 		break;
+	}
 
 	case IROp::SltConst:
-		LoadGPR(SCRATCH1, inst.src1);
-		if ((s32)inst.constant >= -32768 && (s32)inst.constant <= 32767) {
-			CMPWI(SCRATCH1, (s16)(s32)inst.constant);
-		} else {
-			MOVI2R(SCRATCH2, inst.constant);
-			CMPW(SCRATCH1, SCRATCH2);
+		if (regs_.IsGPRImm(inst.src1)) {
+			regs_.SetGPRImm(inst.dest, (s32)regs_.GetGPRImm(inst.src1) < (s32)inst.constant ? 1 : 0);
+			return;
+		}
+		{
+			PpcReg s1 = regs_.MapGPR(inst.src1);
+			if ((s32)inst.constant >= -32768 && (s32)inst.constant <= 32767) {
+				CMPWI(s1, (s16)(s32)inst.constant);
+			} else {
+				MOVI2R(SCRATCH2, inst.constant);
+				CMPW(s1, SCRATCH2);
+			}
 		}
 		break;
 
 	case IROp::SltUConst:
-		LoadGPR(SCRATCH1, inst.src1);
-		if (inst.constant <= 0xFFFF) {
-			CMPLWI(SCRATCH1, (u16)inst.constant);
-		} else {
-			MOVI2R(SCRATCH2, inst.constant);
-			CMPLW(SCRATCH1, SCRATCH2);
+		if (regs_.IsGPRImm(inst.src1)) {
+			regs_.SetGPRImm(inst.dest, regs_.GetGPRImm(inst.src1) < inst.constant ? 1 : 0);
+			return;
+		}
+		{
+			PpcReg s1 = regs_.MapGPR(inst.src1);
+			if (inst.constant <= 0xFFFF) {
+				CMPLWI(s1, (u16)inst.constant);
+			} else {
+				MOVI2R(SCRATCH2, inst.constant);
+				CMPLW(s1, SCRATCH2);
+			}
 		}
 		break;
 
@@ -753,9 +937,9 @@ void PpcJitBackend::CompIR_Compare(IRInst inst) {
 	}
 
 	// cr0.lt is bit 0 of the cr: rotate it down to bit 31.
-	MFCR(SCRATCH1);
-	RLWINM(SCRATCH1, SCRATCH1, 1, 31, 31);
-	StoreGPR(SCRATCH1, inst.dest);
+	PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+	MFCR(d);
+	RLWINM(d, d, 1, 31, 31);
 }
 
 void PpcJitBackend::CompIR_CondAssign(IRInst inst) {
@@ -763,11 +947,30 @@ void PpcJitBackend::CompIR_CondAssign(IRInst inst) {
 	case IROp::MovZ:
 	case IROp::MovNZ:
 	{
-		LoadGPR(SCRATCH1, inst.src1);
-		CMPWI(SCRATCH1, 0);
+		if (regs_.IsGPRImm(inst.src1)) {
+			u32 cond = regs_.GetGPRImm(inst.src1);
+			bool take = inst.op == IROp::MovZ ? (cond == 0) : (cond != 0);
+			if (take) {
+				if (regs_.IsGPRImm(inst.src2)) {
+					regs_.SetGPRImm(inst.dest, regs_.GetGPRImm(inst.src2));
+				} else {
+					PpcReg s2 = regs_.MapGPR(inst.src2);
+					regs_.SpillLockGPR(inst.src2);
+					PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+					if (d != s2)
+						MR(d, s2);
+				}
+			}
+			break;
+		}
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		PpcReg s2 = regs_.MapGPR(inst.src2);
+		regs_.SpillLockGPR(inst.src1, inst.src2);
+		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::INIT);
+		CMPWI(s1, 0);
 		FixupBranch skip = BC(inst.op == IROp::MovZ ? CondNE() : CondEQ());
-		LoadGPR(SCRATCH2, inst.src2);
-		StoreGPR(SCRATCH2, inst.dest);
+		if (d != s2)
+			MR(d, s2);
 		SetJumpTarget(skip);
 		break;
 	}
@@ -775,14 +978,25 @@ void PpcJitBackend::CompIR_CondAssign(IRInst inst) {
 	case IROp::Max:
 	case IROp::Min:
 	{
-		LoadGPR(SCRATCH1, inst.src1);
-		LoadGPR(SCRATCH2, inst.src2);
-		CMPW(SCRATCH1, SCRATCH2);
-		// Keep src1 if it's greater (Max) or less (Min), otherwise take src2.
-		FixupBranch keep = BC(inst.op == IROp::Max ? CondGT() : CondLT());
-		MR(SCRATCH1, SCRATCH2);
-		SetJumpTarget(keep);
-		StoreGPR(SCRATCH1, inst.dest);
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		PpcReg s2 = regs_.MapGPR(inst.src2);
+		regs_.SpillLockGPR(inst.src1, inst.src2);
+		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+		CMPW(s1, s2);
+		if (d == s1) {
+			FixupBranch keep = BC(inst.op == IROp::Max ? CondGT() : CondLT());
+			MR(d, s2);
+			SetJumpTarget(keep);
+		} else if (d == s2) {
+			FixupBranch keep = BC(inst.op == IROp::Max ? CondLT() : CondGT());
+			MR(d, s1);
+			SetJumpTarget(keep);
+		} else {
+			MR(d, s1);
+			FixupBranch keep = BC(inst.op == IROp::Max ? CondGT() : CondLT());
+			MR(d, s2);
+			SetJumpTarget(keep);
+		}
 		break;
 	}
 
@@ -795,21 +1009,74 @@ void PpcJitBackend::CompIR_CondAssign(IRInst inst) {
 void PpcJitBackend::CompIR_HiLo(IRInst inst) {
 	switch (inst.op) {
 	case IROp::MtLo:
-		LoadGPR(SCRATCH1, inst.src1);
-		StoreGPR(SCRATCH1, IRREG_LO);
+		if (regs_.IsGPRImm(inst.src1)) {
+			regs_.SetGPRImm(IRREG_LO, regs_.GetGPRImm(inst.src1));
+		} else {
+			PpcReg s1 = regs_.MapGPR(inst.src1);
+			regs_.SpillLockGPR(inst.src1);
+			PpcReg lo = regs_.MapGPR(IRREG_LO, MIPSMap::NOINIT);
+			if (lo != s1)
+				MR(lo, s1);
+		}
 		break;
 	case IROp::MtHi:
-		LoadGPR(SCRATCH1, inst.src1);
-		StoreGPR(SCRATCH1, IRREG_HI);
+		if (regs_.IsGPRImm(inst.src1)) {
+			regs_.SetGPRImm(IRREG_HI, regs_.GetGPRImm(inst.src1));
+		} else {
+			PpcReg s1 = regs_.MapGPR(inst.src1);
+			regs_.SpillLockGPR(inst.src1);
+			PpcReg hi = regs_.MapGPR(IRREG_HI, MIPSMap::NOINIT);
+			if (hi != s1)
+				MR(hi, s1);
+		}
 		break;
 	case IROp::MfLo:
-		LoadGPR(SCRATCH1, IRREG_LO);
-		StoreGPR(SCRATCH1, inst.dest);
+		if (regs_.IsGPRImm(IRREG_LO)) {
+			regs_.SetGPRImm(inst.dest, regs_.GetGPRImm(IRREG_LO));
+		} else {
+			PpcReg lo = regs_.MapGPR(IRREG_LO);
+			regs_.SpillLockGPR(IRREG_LO);
+			PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+			if (d != lo)
+				MR(d, lo);
+		}
 		break;
 	case IROp::MfHi:
-		LoadGPR(SCRATCH1, IRREG_HI);
-		StoreGPR(SCRATCH1, inst.dest);
+		if (regs_.IsGPRImm(IRREG_HI)) {
+			regs_.SetGPRImm(inst.dest, regs_.GetGPRImm(IRREG_HI));
+		} else {
+			PpcReg hi = regs_.MapGPR(IRREG_HI);
+			regs_.SpillLockGPR(IRREG_HI);
+			PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+			if (d != hi)
+				MR(d, hi);
+		}
 		break;
+	default:
+		CompIR_Generic(inst);
+		break;
+	}
+}
+
+void PpcJitBackend::CompIR_Div(IRInst inst) {
+	switch (inst.op) {
+	case IROp::Div:
+	case IROp::DivU:
+	{
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		PpcReg s2 = regs_.MapGPR(inst.src2);
+		regs_.SpillLockGPR(inst.src1, inst.src2);
+		PpcReg lo = regs_.MapGPR(IRREG_LO, MIPSMap::NOINIT);
+		regs_.SpillLockGPR(IRREG_LO);
+		PpcReg hi = regs_.MapGPR(IRREG_HI, MIPSMap::NOINIT);
+		if (inst.op == IROp::Div)
+			DIVW(lo, s1, s2);
+		else
+			DIVWU(lo, s1, s2);
+		MULLW(SCRATCH1, lo, s2);
+		SUB(hi, s1, SCRATCH1);
+		break;
+	}
 	default:
 		CompIR_Generic(inst);
 		break;
@@ -818,8 +1085,12 @@ void PpcJitBackend::CompIR_HiLo(IRInst inst) {
 
 PpcReg PpcJitBackend::GuestAddress(PpcReg addrReg, s32 offset, PpcReg temp) {
 	// Same as the interpreter: (reg + offset) & MEMVIEW32_MASK, as an index off MEMBASEREG.
-	ADDI32(temp, addrReg, offset);
-	CLRLWI(temp, temp, 4);
+	if (offset != 0) {
+		ADDI32(temp, addrReg, offset);
+		CLRLWI(temp, temp, 4);
+	} else {
+		CLRLWI(temp, addrReg, 4);
+	}
 	return temp;
 }
 
@@ -836,31 +1107,37 @@ void PpcJitBackend::CompIR_Load(IRInst inst) {
 		return;
 	}
 
-	LoadGPR(SCRATCH1, inst.src1);
-	PpcReg addr = GuestAddress(SCRATCH1, (s32)inst.constant, SCRATCH1);
+	PpcReg addr = SCRATCH1;
+	if (regs_.IsGPRImm(inst.src1)) {
+		u32 ea = (regs_.GetGPRImm(inst.src1) + inst.constant) & Memory::MEMVIEW32_MASK;
+		MOVI2R(addr, ea);
+	} else {
+		PpcReg base = regs_.MapGPR(inst.src1);
+		addr = GuestAddress(base, (s32)inst.constant, SCRATCH1);
+	}
+	PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
 	// PSP memory is little-endian, so the 16/32-bit accesses are byte-reversed.
 	switch (inst.op) {
 	case IROp::Load8:
-		LBZX(SCRATCH2, MEMBASEREG, addr);
+		LBZX(d, MEMBASEREG, addr);
 		break;
 	case IROp::Load8Ext:
-		LBZX(SCRATCH2, MEMBASEREG, addr);
-		EXTSB(SCRATCH2, SCRATCH2);
+		LBZX(d, MEMBASEREG, addr);
+		EXTSB(d, d);
 		break;
 	case IROp::Load16:
-		LHBRX(SCRATCH2, MEMBASEREG, addr);
+		LHBRX(d, MEMBASEREG, addr);
 		break;
 	case IROp::Load16Ext:
-		LHBRX(SCRATCH2, MEMBASEREG, addr);
-		EXTSH(SCRATCH2, SCRATCH2);
+		LHBRX(d, MEMBASEREG, addr);
+		EXTSH(d, d);
 		break;
 	case IROp::Load32:
-		LWBRX(SCRATCH2, MEMBASEREG, addr);
+		LWBRX(d, MEMBASEREG, addr);
 		break;
 	default:
 		break;
 	}
-	StoreGPR(SCRATCH2, inst.dest);
 }
 
 void PpcJitBackend::CompIR_Store(IRInst inst) {
@@ -874,18 +1151,31 @@ void PpcJitBackend::CompIR_Store(IRInst inst) {
 		return;
 	}
 
-	LoadGPR(SCRATCH1, inst.src1);
-	PpcReg addr = GuestAddress(SCRATCH1, (s32)inst.constant, SCRATCH1);
-	LoadGPR(SCRATCH2, inst.src3);
+	PpcReg addr = SCRATCH1;
+	if (regs_.IsGPRImm(inst.src1)) {
+		u32 ea = (regs_.GetGPRImm(inst.src1) + inst.constant) & Memory::MEMVIEW32_MASK;
+		MOVI2R(addr, ea);
+	} else {
+		PpcReg base = regs_.MapGPR(inst.src1);
+		regs_.SpillLockGPR(inst.src1);
+		addr = GuestAddress(base, (s32)inst.constant, SCRATCH1);
+	}
+	PpcReg val;
+	if (regs_.IsGPRImm(inst.src3)) {
+		MOVI2R(SCRATCH2, regs_.GetGPRImm(inst.src3));
+		val = SCRATCH2;
+	} else {
+		val = regs_.MapGPR(inst.src3);
+	}
 	switch (inst.op) {
 	case IROp::Store8:
-		STBX(SCRATCH2, MEMBASEREG, addr);
+		STBX(val, MEMBASEREG, addr);
 		break;
 	case IROp::Store16:
-		STHBRX(SCRATCH2, MEMBASEREG, addr);
+		STHBRX(val, MEMBASEREG, addr);
 		break;
 	case IROp::Store32:
-		STWBRX(SCRATCH2, MEMBASEREG, addr);
+		STWBRX(val, MEMBASEREG, addr);
 		break;
 	default:
 		break;
@@ -895,15 +1185,35 @@ void PpcJitBackend::CompIR_Store(IRInst inst) {
 void PpcJitBackend::CompIR_Exit(IRInst inst) {
 	switch (inst.op) {
 	case IROp::ExitToConst:
+		regs_.FlushAll();
 		WriteConstExit(inst.constant);
 		break;
 
 	case IROp::ExitToReg:
-		LoadGPR(SCRATCH1, inst.src1);
-		QuickJ(dispatcherPCInR3_);
+		if (regs_.IsGPRImm(inst.src1)) {
+			u32 pc = regs_.GetGPRImm(inst.src1);
+			regs_.FlushAll();
+			MOVI2R(SCRATCH1, pc);
+		} else {
+			PpcReg r = regs_.MapGPR(inst.src1);
+			MR(SCRATCH1, r);
+			regs_.FlushAll();
+		}
+		STW(SCRATCH1, CTXREG, (s16)offsetof(MIPSState, pc));
+		CMPWI(DOWNCOUNTREG, 0);
+		BC(CondLT(), outerLoop_);
+		RLWINM(SCRATCH1, SCRATCH1, 0, 4, 29);
+		MOVI2R(SCRATCH2, (u32)(uintptr_t)mips_->space->blockShadow);
+		LWZX(SCRATCH1, SCRATCH2, SCRATCH1);
+		CMPWI(SCRATCH1, 0);
+		BC(CondEQ(), hooks_.blockShadowHook);
+		ADD(SCRATCH1, JITBASEREG, SCRATCH1);
+		MTCTR(SCRATCH1);
+		BCTR();
 		break;
 
 	case IROp::ExitToPC:
+		regs_.FlushAll();
 		QuickJ(dispatcherCheckCoreState_);
 		break;
 
@@ -918,38 +1228,66 @@ void PpcJitBackend::CompIR_ExitIf(IRInst inst) {
 	switch (inst.op) {
 	case IROp::ExitToConstIfEq:
 	case IROp::ExitToConstIfNeq:
-		LoadGPR(SCRATCH1, inst.src1);
-		LoadGPR(SCRATCH2, inst.src2);
-		CMPW(SCRATCH1, SCRATCH2);
+	{
+		if (regs_.IsGPRImm(inst.src1) && regs_.GetGPRImm(inst.src1) == 0) {
+			PpcReg s2 = regs_.MapGPR(inst.src2);
+			CMPWI(s2, 0);
+		} else if (regs_.IsGPRImm(inst.src2) && regs_.GetGPRImm(inst.src2) == 0) {
+			PpcReg s1 = regs_.MapGPR(inst.src1);
+			CMPWI(s1, 0);
+		} else {
+			PpcReg s1 = regs_.MapGPR(inst.src1);
+			PpcReg s2 = regs_.MapGPR(inst.src2);
+			CMPW(s1, s2);
+		}
 		skip = BC(inst.op == IROp::ExitToConstIfEq ? CondNE() : CondEQ());
 		break;
+	}
 
 	case IROp::ExitToConstIfGtZ:
-		LoadGPR(SCRATCH1, inst.src1);
-		CMPWI(SCRATCH1, 0);
+	{
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		CMPWI(s1, 0);
 		skip = BC(CondLE());
 		break;
+	}
 	case IROp::ExitToConstIfGeZ:
-		LoadGPR(SCRATCH1, inst.src1);
-		CMPWI(SCRATCH1, 0);
+	{
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		CMPWI(s1, 0);
 		skip = BC(CondLT());
 		break;
+	}
 	case IROp::ExitToConstIfLtZ:
-		LoadGPR(SCRATCH1, inst.src1);
-		CMPWI(SCRATCH1, 0);
+	{
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		CMPWI(s1, 0);
 		skip = BC(CondGE());
 		break;
+	}
 	case IROp::ExitToConstIfLeZ:
-		LoadGPR(SCRATCH1, inst.src1);
-		CMPWI(SCRATCH1, 0);
+	{
+		PpcReg s1 = regs_.MapGPR(inst.src1);
+		CMPWI(s1, 0);
 		skip = BC(CondGT());
 		break;
+	}
+
+	case IROp::ExitToConstIfFpTrue:
+	case IROp::ExitToConstIfFpFalse:
+	{
+		PpcReg fpcond = regs_.MapGPR(IRREG_FPCOND);
+		CMPLWI(fpcond, 0);
+		skip = BC(inst.op == IROp::ExitToConstIfFpTrue ? CondEQ() : CondNE());
+		break;
+	}
 
 	default:
 		CompIR_Generic(inst);
 		return;
 	}
 
+	regs_.FlushAllOnSidePath();
 	WriteConstExit(inst.constant);
 	SetJumpTarget(skip);
 }

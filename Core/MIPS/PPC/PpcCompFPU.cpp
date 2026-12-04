@@ -68,8 +68,15 @@ void PpcJitBackend::CompIR_FLoad(IRInst inst) {
 		CompIR_Generic(inst);
 		return;
 	}
-	LoadGPR(SCRATCH1, inst.src1);
-	PpcReg addr = GuestAddress(SCRATCH1, (s32)inst.constant, SCRATCH1);
+	PpcReg addr = SCRATCH1;
+	if (regs_.IsGPRImm(inst.src1)) {
+		u32 ea = (regs_.GetGPRImm(inst.src1) + inst.constant) & Memory::MEMVIEW32_MASK;
+		MOVI2R(addr, ea);
+	} else {
+		PpcReg base = regs_.MapGPR(inst.src1);
+		addr = GuestAddress(base, (s32)inst.constant, SCRATCH1);
+	}
+	regs_.DiscardFPR(inst.dest);
 	LWBRX(SCRATCH2, MEMBASEREG, addr);
 	StoreFPRBits(SCRATCH2, inst.dest);
 }
@@ -79,8 +86,15 @@ void PpcJitBackend::CompIR_FStore(IRInst inst) {
 		CompIR_Generic(inst);
 		return;
 	}
-	LoadGPR(SCRATCH1, inst.src1);
-	PpcReg addr = GuestAddress(SCRATCH1, (s32)inst.constant, SCRATCH1);
+	PpcReg addr = SCRATCH1;
+	if (regs_.IsGPRImm(inst.src1)) {
+		u32 ea = (regs_.GetGPRImm(inst.src1) + inst.constant) & Memory::MEMVIEW32_MASK;
+		MOVI2R(addr, ea);
+	} else {
+		PpcReg base = regs_.MapGPR(inst.src1);
+		addr = GuestAddress(base, (s32)inst.constant, SCRATCH1);
+	}
+	regs_.FlushFPR(inst.src3);
 	LoadFPRBits(SCRATCH2, inst.src3);
 	STWBRX(SCRATCH2, MEMBASEREG, addr);
 }
@@ -90,11 +104,18 @@ void PpcJitBackend::CompIR_VecLoad(IRInst inst) {
 		CompIR_Generic(inst);
 		return;
 	}
-	LoadGPR(SCRATCH1, inst.src1);
-	PpcReg addr = GuestAddress(SCRATCH1, (s32)inst.constant, SCRATCH1);
+	PpcReg addr = SCRATCH1;
+	if (regs_.IsGPRImm(inst.src1)) {
+		u32 ea = (regs_.GetGPRImm(inst.src1) + inst.constant) & Memory::MEMVIEW32_MASK;
+		MOVI2R(addr, ea);
+	} else {
+		PpcReg base = regs_.MapGPR(inst.src1);
+		addr = GuestAddress(base, (s32)inst.constant, SCRATCH1);
+	}
 	for (int i = 0; i < 4; i++) {
 		if (i != 0)
 			ADDI(addr, addr, 4);
+		regs_.DiscardFPR(inst.dest + i);
 		LWBRX(SCRATCH2, MEMBASEREG, addr);
 		StoreFPRBits(SCRATCH2, inst.dest + i);
 	}
@@ -105,11 +126,18 @@ void PpcJitBackend::CompIR_VecStore(IRInst inst) {
 		CompIR_Generic(inst);
 		return;
 	}
-	LoadGPR(SCRATCH1, inst.src1);
-	PpcReg addr = GuestAddress(SCRATCH1, (s32)inst.constant, SCRATCH1);
+	PpcReg addr = SCRATCH1;
+	if (regs_.IsGPRImm(inst.src1)) {
+		u32 ea = (regs_.GetGPRImm(inst.src1) + inst.constant) & Memory::MEMVIEW32_MASK;
+		MOVI2R(addr, ea);
+	} else {
+		PpcReg base = regs_.MapGPR(inst.src1);
+		addr = GuestAddress(base, (s32)inst.constant, SCRATCH1);
+	}
 	for (int i = 0; i < 4; i++) {
 		if (i != 0)
 			ADDI(addr, addr, 4);
+		regs_.FlushFPR(inst.src3 + i);
 		LoadFPRBits(SCRATCH2, inst.src3 + i);
 		STWBRX(SCRATCH2, MEMBASEREG, addr);
 	}
@@ -121,24 +149,30 @@ void PpcJitBackend::CompIR_FArith(IRInst inst) {
 	case IROp::FSub:
 	case IROp::FMul:
 	case IROp::FDiv:
-		LoadFPR(F0, inst.src1);
-		LoadFPR(F1, inst.src2);
+	{
+		PpcFReg f1 = regs_.MapFPR(inst.src1);
+		PpcFReg f2 = regs_.MapFPR(inst.src2);
+		regs_.SpillLockFPR(inst.src1, inst.src2);
+		PpcFReg fd = regs_.MapFPR(inst.dest, MIPSMap::NOINIT);
 		if (inst.op == IROp::FAdd)
-			FADDS(F0, F0, F1);
+			FADDS(fd, f1, f2);
 		else if (inst.op == IROp::FSub)
-			FSUBS(F0, F0, F1);
+			FSUBS(fd, f1, f2);
 		else if (inst.op == IROp::FMul)
-			FMULS(F0, F0, F1);  // inf * 0 gives PowerPC's default NaN, 0x7FC00000, as the PSP does.
+			FMULS(fd, f1, f2);  // inf * 0 gives PowerPC's default NaN, 0x7FC00000, as the PSP does.
 		else
-			FDIVS(F0, F0, F1);
-		StoreFPR(F0, inst.dest);
+			FDIVS(fd, f1, f2);
 		break;
+	}
 
 	case IROp::FNeg:
-		LoadFPRBits(SCRATCH1, inst.src1);
-		XORIS(SCRATCH1, SCRATCH1, 0x8000);
-		StoreFPRBits(SCRATCH1, inst.dest);
+	{
+		PpcFReg f1 = regs_.MapFPR(inst.src1);
+		regs_.SpillLockFPR(inst.src1);
+		PpcFReg fd = regs_.MapFPR(inst.dest, MIPSMap::NOINIT);
+		FNEG(fd, f1);
 		break;
+	}
 
 	default:
 		CompIR_Generic(inst);
@@ -149,15 +183,23 @@ void PpcJitBackend::CompIR_FArith(IRInst inst) {
 void PpcJitBackend::CompIR_FAssign(IRInst inst) {
 	switch (inst.op) {
 	case IROp::FMov:
-		LoadFPRBits(SCRATCH1, inst.src1);
-		StoreFPRBits(SCRATCH1, inst.dest);
+	{
+		PpcFReg f1 = regs_.MapFPR(inst.src1);
+		regs_.SpillLockFPR(inst.src1);
+		PpcFReg fd = regs_.MapFPR(inst.dest, MIPSMap::NOINIT);
+		if (fd != f1)
+			FMR(fd, f1);
 		break;
+	}
 
 	case IROp::FAbs:
-		LoadFPRBits(SCRATCH1, inst.src1);
-		CLRLWI(SCRATCH1, SCRATCH1, 1);
-		StoreFPRBits(SCRATCH1, inst.dest);
+	{
+		PpcFReg f1 = regs_.MapFPR(inst.src1);
+		regs_.SpillLockFPR(inst.src1);
+		PpcFReg fd = regs_.MapFPR(inst.dest, MIPSMap::NOINIT);
+		FABS(fd, f1);
 		break;
+	}
 
 	default:
 		CompIR_Generic(inst);
@@ -171,16 +213,15 @@ void PpcJitBackend::CompIR_FCompare(IRInst inst) {
 		return;
 	}
 
-	const s16 fpcondOffset = GPRSlot(IRREG_FPCOND);
 	if ((IRFpCompareMode)inst.dest == IRFpCompareMode::False) {
-		LI(SCRATCH1, 0);
-		STW(SCRATCH1, CTXREG, fpcondOffset);
+		regs_.SetGPRImm(IRREG_FPCOND, 0);
 		return;
 	}
 
-	LoadFPR(F0, inst.src1);
-	LoadFPR(F1, inst.src2);
-	FCMPU(F0, F1);
+	PpcFReg f1 = regs_.MapFPR(inst.src1);
+	PpcFReg f2 = regs_.MapFPR(inst.src2);
+	PpcReg fpcond = regs_.MapGPR(IRREG_FPCOND, MIPSMap::NOINIT);
+	FCMPU(f1, f2);
 	// cr0 is the top nibble of the cr: LT, GT, EQ, UN. Rotate the wanted bit down to bit 31.
 	MFCR(SCRATCH1);
 	auto bit = [&](PpcReg dst, int crBit) {
@@ -188,62 +229,85 @@ void PpcJitBackend::CompIR_FCompare(IRInst inst) {
 	};
 	switch ((IRFpCompareMode)inst.dest) {
 	case IRFpCompareMode::EitherUnordered:
-		bit(SCRATCH2, 3);
+		bit(fpcond, 3);
 		break;
 	case IRFpCompareMode::EqualOrdered:
-		bit(SCRATCH2, 2);
+		bit(fpcond, 2);
 		break;
 	case IRFpCompareMode::EqualUnordered:
-		bit(SCRATCH2, 2);
+		bit(fpcond, 2);
 		bit(SCRATCH3, 3);
-		OR(SCRATCH2, SCRATCH2, SCRATCH3);
+		OR(fpcond, fpcond, SCRATCH3);
 		break;
 	case IRFpCompareMode::LessEqualOrdered:
-		bit(SCRATCH2, 0);
+		bit(fpcond, 0);
 		bit(SCRATCH3, 2);
-		OR(SCRATCH2, SCRATCH2, SCRATCH3);
+		OR(fpcond, fpcond, SCRATCH3);
 		break;
 	case IRFpCompareMode::LessEqualUnordered:
 		// !(a > b)
-		bit(SCRATCH2, 1);
-		XORI(SCRATCH2, SCRATCH2, 1);
+		bit(fpcond, 1);
+		XORI(fpcond, fpcond, 1);
 		break;
 	case IRFpCompareMode::LessOrdered:
-		bit(SCRATCH2, 0);
+		bit(fpcond, 0);
 		break;
 	case IRFpCompareMode::LessUnordered:
 		// !(a >= b): less, or unordered.
-		bit(SCRATCH2, 0);
+		bit(fpcond, 0);
 		bit(SCRATCH3, 3);
-		OR(SCRATCH2, SCRATCH2, SCRATCH3);
+		OR(fpcond, fpcond, SCRATCH3);
 		break;
 	default:
-		LI(SCRATCH2, 0);
+		LI(fpcond, 0);
 		break;
 	}
-	STW(SCRATCH2, CTXREG, fpcondOffset);
 }
 
 void PpcJitBackend::CompIR_Transfer(IRInst inst) {
 	switch (inst.op) {
 	case IROp::FMovFromGPR:
-		LoadGPR(SCRATCH1, inst.src1);
-		StoreFPRBits(SCRATCH1, inst.dest);
+		if (regs_.IsGPRImm(inst.src1)) {
+			regs_.DiscardFPR(inst.dest);
+			MOVI2R(SCRATCH1, regs_.GetGPRImm(inst.src1));
+			StoreFPRBits(SCRATCH1, inst.dest);
+		} else {
+			PpcReg s1 = regs_.MapGPR(inst.src1);
+			regs_.DiscardFPR(inst.dest);
+			StoreFPRBits(s1, inst.dest);
+		}
 		break;
 
 	case IROp::FMovToGPR:
-		LoadFPRBits(SCRATCH1, inst.src1);
-		StoreGPR(SCRATCH1, inst.dest);
+	{
+		regs_.FlushFPR(inst.src1);
+		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+		LoadFPRBits(d, inst.src1);
 		break;
+	}
 
 	case IROp::FpCondFromReg:
-		LoadGPR(SCRATCH1, inst.src1);
-		STW(SCRATCH1, CTXREG, GPRSlot(IRREG_FPCOND));
+		if (regs_.IsGPRImm(inst.src1)) {
+			regs_.SetGPRImm(IRREG_FPCOND, regs_.GetGPRImm(inst.src1));
+		} else {
+			PpcReg s1 = regs_.MapGPR(inst.src1);
+			regs_.SpillLockGPR(inst.src1);
+			PpcReg fc = regs_.MapGPR(IRREG_FPCOND, MIPSMap::NOINIT);
+			if (fc != s1)
+				MR(fc, s1);
+		}
 		break;
 
 	case IROp::FpCondToReg:
-		LWZ(SCRATCH1, CTXREG, GPRSlot(IRREG_FPCOND));
-		StoreGPR(SCRATCH1, inst.dest);
+		if (regs_.IsGPRImm(IRREG_FPCOND)) {
+			regs_.SetGPRImm(inst.dest, regs_.GetGPRImm(IRREG_FPCOND));
+		} else {
+			PpcReg fc = regs_.MapGPR(IRREG_FPCOND);
+			regs_.SpillLockGPR(IRREG_FPCOND);
+			PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
+			if (d != fc)
+				MR(d, fc);
+		}
 		break;
 
 	default:
@@ -253,8 +317,6 @@ void PpcJitBackend::CompIR_Transfer(IRInst inst) {
 }
 
 void PpcJitBackend::CompIR_Mult(IRInst inst) {
-	LoadGPR(SCRATCH1, inst.src1);
-	LoadGPR(SCRATCH2, inst.src2);
 	const bool isSigned = inst.op == IROp::Mult || inst.op == IROp::Madd || inst.op == IROp::Msub;
 	switch (inst.op) {
 	case IROp::Mult:
@@ -269,39 +331,48 @@ void PpcJitBackend::CompIR_Mult(IRInst inst) {
 		return;
 	}
 
+	PpcReg s1 = regs_.MapGPR(inst.src1);
+	PpcReg s2 = regs_.MapGPR(inst.src2);
+	regs_.SpillLockGPR(inst.src1, inst.src2);
+
 	// The 64-bit product in SCRATCH4 (high) : SCRATCH3 (low).
-	MULLW(SCRATCH3, SCRATCH1, SCRATCH2);
+	MULLW(SCRATCH3, s1, s2);
 	if (isSigned)
-		MULHW(SCRATCH4, SCRATCH1, SCRATCH2);
+		MULHW(SCRATCH4, s1, s2);
 	else
-		MULHWU(SCRATCH4, SCRATCH1, SCRATCH2);
+		MULHWU(SCRATCH4, s1, s2);
 
 	if (inst.op == IROp::Mult || inst.op == IROp::MultU) {
-		StoreGPR(SCRATCH3, IRREG_LO);
-		StoreGPR(SCRATCH4, IRREG_HI);
+		PpcReg lo = regs_.MapGPR(IRREG_LO, MIPSMap::NOINIT);
+		regs_.SpillLockGPR(IRREG_LO);
+		PpcReg hi = regs_.MapGPR(IRREG_HI, MIPSMap::NOINIT);
+		MR(lo, SCRATCH3);
+		MR(hi, SCRATCH4);
 		return;
 	}
 
-	LWZ(SCRATCH1, CTXREG, GPRSlot(IRREG_LO));
-	LWZ(SCRATCH2, CTXREG, GPRSlot(IRREG_HI));
+	PpcReg lo = regs_.MapGPR(IRREG_LO, MIPSMap::DIRTY);
+	regs_.SpillLockGPR(IRREG_LO);
+	PpcReg hi = regs_.MapGPR(IRREG_HI, MIPSMap::DIRTY);
 	if (inst.op == IROp::Madd || inst.op == IROp::MaddU) {
-		ADDC(SCRATCH1, SCRATCH1, SCRATCH3);
-		ADDE(SCRATCH2, SCRATCH2, SCRATCH4);
+		ADDC(lo, lo, SCRATCH3);
+		ADDE(hi, hi, SCRATCH4);
 	} else {
 		// HI:LO - product. subfc/subfe compute rb - ra.
-		SUBFC(SCRATCH1, SCRATCH3, SCRATCH1);
-		SUBFE(SCRATCH2, SCRATCH4, SCRATCH2);
+		SUBFC(lo, SCRATCH3, lo);
+		SUBFE(hi, SCRATCH4, hi);
 	}
-	StoreGPR(SCRATCH1, IRREG_LO);
-	StoreGPR(SCRATCH2, IRREG_HI);
 }
 
 void PpcJitBackend::CompIR_VecAssign(IRInst inst) {
 	switch (inst.op) {
 	case IROp::Vec4Mov:
 		for (int i = 0; i < 4; i++) {
-			LoadFPRBits(SCRATCH1, inst.src1 + i);
-			StoreFPRBits(SCRATCH1, inst.dest + i);
+			PpcFReg f1 = regs_.MapFPR(inst.src1 + i);
+			regs_.SpillLockFPR(inst.src1 + i);
+			PpcFReg fd = regs_.MapFPR(inst.dest + i, MIPSMap::NOINIT);
+			if (fd != f1)
+				FMR(fd, f1);
 		}
 		break;
 
@@ -321,6 +392,7 @@ void PpcJitBackend::CompIR_VecAssign(IRInst inst) {
 			return;
 		}
 		for (int i = 0; i < 4; i++) {
+			regs_.DiscardFPR(inst.dest + i);
 			u32 bits;
 			memcpy(&bits, &initValues[inst.src1][i], 4);
 			MOVI2R(SCRATCH1, bits);
@@ -333,10 +405,15 @@ void PpcJitBackend::CompIR_VecAssign(IRInst inst) {
 	{
 		// Read all four first: the destination can overlap the source.
 		static const PpcReg lanes[4] = { R3, R4, R5, R6 };
-		for (int i = 0; i < 4; i++)
-			LoadFPRBits(lanes[i], inst.src1 + Vec4ShuffleLane(inst.src2, i));
-		for (int i = 0; i < 4; i++)
+		for (int i = 0; i < 4; i++) {
+			IRReg src = inst.src1 + Vec4ShuffleLane(inst.src2, i);
+			regs_.FlushFPR(src);
+			LoadFPRBits(lanes[i], src);
+		}
+		for (int i = 0; i < 4; i++) {
+			regs_.DiscardFPR(inst.dest + i);
 			StoreFPRBits(lanes[i], inst.dest + i);
+		}
 		break;
 	}
 
@@ -352,42 +429,48 @@ void PpcJitBackend::CompIR_VecArith(IRInst inst) {
 	case IROp::Vec4Sub:
 	case IROp::Vec4Mul:
 	case IROp::Vec4Div:
-		// Lane by lane. Each lane is read before its result is written, and lanes don't mix, so
-		// overlapping registers are fine.
 		for (int i = 0; i < 4; i++) {
-			LoadFPR(F0, inst.src1 + i);
-			LoadFPR(F1, inst.src2 + i);
+			PpcFReg f1 = regs_.MapFPR(inst.src1 + i);
+			PpcFReg f2 = regs_.MapFPR(inst.src2 + i);
+			regs_.SpillLockFPR(inst.src1 + i, inst.src2 + i);
+			PpcFReg fd = regs_.MapFPR(inst.dest + i, MIPSMap::NOINIT);
 			if (inst.op == IROp::Vec4Add)
-				FADDS(F0, F0, F1);
+				FADDS(fd, f1, f2);
 			else if (inst.op == IROp::Vec4Sub)
-				FSUBS(F0, F0, F1);
+				FSUBS(fd, f1, f2);
 			else if (inst.op == IROp::Vec4Mul)
-				FMULS(F0, F0, F1);
+				FMULS(fd, f1, f2);
 			else
-				FDIVS(F0, F0, F1);
-			StoreFPR(F0, inst.dest + i);
+				FDIVS(fd, f1, f2);
 		}
 		break;
 
 	case IROp::Vec4Scale:
+	{
 		// The factor first: it may be one of the destination lanes.
-		LoadFPR(F1, inst.src2);
+		PpcFReg fScale = regs_.MapFPR(inst.src2);
+		regs_.SpillLockFPR(inst.src2);
+		// Keep scale in F1 so even if inst.src2 == inst.dest + i it is safe.
+		FMR(F1, fScale);
 		for (int i = 0; i < 4; i++) {
-			LoadFPR(F0, inst.src1 + i);
-			FMULS(F0, F0, F1);
-			StoreFPR(F0, inst.dest + i);
+			PpcFReg f1 = regs_.MapFPR(inst.src1 + i);
+			regs_.SpillLockFPR(inst.src1 + i);
+			PpcFReg fd = regs_.MapFPR(inst.dest + i, MIPSMap::NOINIT);
+			FMULS(fd, f1, F1);
 		}
 		break;
+	}
 
 	case IROp::Vec4Neg:
 	case IROp::Vec4Abs:
 		for (int i = 0; i < 4; i++) {
-			LoadFPRBits(SCRATCH1, inst.src1 + i);
+			PpcFReg f1 = regs_.MapFPR(inst.src1 + i);
+			regs_.SpillLockFPR(inst.src1 + i);
+			PpcFReg fd = regs_.MapFPR(inst.dest + i, MIPSMap::NOINIT);
 			if (inst.op == IROp::Vec4Neg)
-				XORIS(SCRATCH1, SCRATCH1, 0x8000);
+				FNEG(fd, f1);
 			else
-				CLRLWI(SCRATCH1, SCRATCH1, 1);
-			StoreFPRBits(SCRATCH1, inst.dest + i);
+				FABS(fd, f1);
 		}
 		break;
 

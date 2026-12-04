@@ -6,7 +6,9 @@
 #include <map>
 #include <utility>
 
+#include <gx2/sampler.h>
 #include <gx2/shaders.h>
+#include <gx2/texture.h>
 
 #include "Common/GPU/thin3d.h"
 #include "GPU/Common/VertexDecoderCommon.h"
@@ -84,6 +86,18 @@ private:
 	} state_;
 	Draw::Viewport viewport_{};
 	int scissor_[4]{};
+
+	uint32_t lastEpoch_ = 0;
+	bool gx2DrawStateValid_ = false;
+	bool gx2ShaderStateValid_ = false;
+	bool lastHwDepthClamp_ = false;
+	bool lastTargetHasDepth_ = false;
+	State lastState_{};
+	GX2VertexShaderObj *lastNativeVS_ = nullptr;
+	void *lastNativeFS_ = nullptr;
+	GX2FetchShader *lastNativeFetch_ = nullptr;
+	const GX2Texture *lastNativeTex_[3]{};
+	const GX2Sampler *lastNativeSampler_[3]{};
 
 	// Diagnostics, logged every few seconds.
 	int diagFrames_ = 0;

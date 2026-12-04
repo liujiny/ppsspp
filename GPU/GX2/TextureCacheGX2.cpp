@@ -7,6 +7,7 @@
 #include "Common/GPU/thin3d.h"
 #include "Common/Log.h"
 #include "Common/MemoryUtil.h"
+#include "Common/TimeUtil.h"
 #include "GPU/GPUState.h"
 #include "GPU/Common/DrawEngineCommon.h"
 #include "GPU/GX2/TextureCacheGX2.h"
@@ -107,6 +108,10 @@ void *TextureCacheGX2::GetNativeTextureView(const TexCacheEntry *entry, bool fla
 }
 
 void TextureCacheGX2::BuildTexture(TexCacheEntry *const entry) {
+	static uint32_t s_buildCalls = 0;
+	static double s_buildSec = 0.0;
+	static double s_lastLog = 0.0;
+	const double bt0 = time_now_d();
 	BuildTexturePlan plan;
 	if (!PrepareBuildTexture(plan, entry)) {
 		return;
@@ -150,5 +155,14 @@ void TextureCacheGX2::BuildTexture(TexCacheEntry *const entry) {
 	entry->status |= TexStatus::NO_MIPS;
 	if (plan.doReplace) {
 		entry->SetAlphaStatus(plan.replaced->AlphaStatus());
+	}
+	s_buildCalls++;
+	s_buildSec += time_now_d() - bt0;
+	double now = time_now_d();
+	if (now - s_lastLog >= 2.0) {
+		NOTICE_LOG(Log::G3D, "GX2 BuildTexture: %u calls, %.2f ms", s_buildCalls, s_buildSec * 1000.0);
+		s_buildCalls = 0;
+		s_buildSec = 0.0;
+		s_lastLog = now;
 	}
 }

@@ -745,6 +745,7 @@ public:
 		curPipeline_ = nullptr;
 		pipelineDirty_ = true;
 	}
+	uint32_t StateEpoch() const override { return stateEpoch_; }
 	void HandleEvent(Event ev, int width, int height, void *param1, void *param2) override {}
 	void SetInvalidationCallback(InvalidationCallback callback) override { invalidationCallback_ = callback; }
 	int GetFrameCount() override { return frameCount_; }
@@ -772,6 +773,7 @@ private:
 	GX2FramebufferObject *curFB_ = nullptr;
 	GX2Pipeline *curPipeline_ = nullptr;
 	bool pipelineDirty_ = true;
+	uint32_t stateEpoch_ = 1;
 
 	const GX2Texture *boundTextures_[MAX_TEXTURE_SLOTS]{};
 	const GX2Sampler *boundSamplers_[MAX_TEXTURE_SLOTS]{};
@@ -1038,6 +1040,7 @@ void GX2DrawContext::CopyFramebufferImage(Framebuffer *srcfb, int level, int x, 
 }
 
 void GX2DrawContext::SetTarget(GX2FramebufferObject *fb) {
+	stateEpoch_++;
 	curFB_ = fb;
 	GX2SetColorBuffer(CurColor(), GX2_RENDER_TARGET_0);
 	GX2DepthBuffer *depth = CurDepth();
@@ -1229,6 +1232,7 @@ void GX2DrawContext::ApplyPipelineState() {
 }
 
 void GX2DrawContext::ApplyDrawState() {
+	stateEpoch_++;
 	GX2Pipeline *p = curPipeline_;
 	if (pipelineDirty_)
 		ApplyPipelineState();
@@ -1346,6 +1350,7 @@ void GX2DrawContext::Clear(Aspect aspects, uint32_t colorval, float depthVal, in
 }
 
 void GX2DrawContext::RestoreState() {
+	stateEpoch_++;
 	// GX2's clears and copies leave the GPU state changed. Our context state shadows every
 	// register we set, so setting it again restores all of it.
 	GX2SetContextState(context_);

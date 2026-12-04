@@ -443,7 +443,11 @@ static u32 ComputeTextureHash(TextureReplacer &replacer, u32 addr, int bufw, int
 
 		// XXH3 is faster than StableQuickTexHash on ARM64 and doesn't collide the way it did (#8249).
 		// Texture replacement keeps its own hash setting above, so this doesn't affect texture packs.
+#if PPSSPP_ARCH(POWERPC)
+		return XXH32(checkp, sizeInRAM, 0);
+#else
 		return (u32)XXH3_64bits(checkp, sizeInRAM);
+#endif
 	} else {
 		return 0;
 	}
@@ -466,7 +470,11 @@ void TextureCacheCommon::UpdateCurrentClut(GEPaletteFormat clutFormat, u32 clutB
 		// but XXH3_64bits should be faster (?).
 		clutHash_ = XXH32((const char *)clutBufRaw_, clutExtendedBytes, 0xC0108888);
 	} else {
+#if PPSSPP_ARCH(POWERPC)
+		clutHash_ = XXH32((const char *)clutBufRaw_, clutExtendedBytes, 0);
+#else
 		clutHash_ = XXH3_64bits((const char *)clutBufRaw_, clutExtendedBytes) & 0xFFFFFFFF;
+#endif
 	}
 	clutBuf_ = clutBufRaw_;
 
@@ -699,6 +707,12 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 			if (entry->lastSyncDomain == gstate_c.textureSyncTimeDomain) {
 				// The texture was last used in the same sync domain.
 				rehash = false;
+#if PPSSPP_PLATFORM(WIIU)
+			} else if ((entry->status & (TexStatus::VIDEO | TexStatus::HASH_RECHECK)) == 0 && (entry->addr & 0x0F000000) >= 0x08000000 &&
+				(uint32_t)(gstate_c.textureSyncTimeDomain - entry->lastSyncDomain) < 60) {
+				// Lazy rehash for static RAM textures on Wii U to avoid hashing megabytes per frame.
+				rehash = false;
+#endif
 			} else {
 				entry->lastSyncDomain = gstate_c.textureSyncTimeDomain;
 				// We don't set rehash = true here, the declaration above did it properly.

@@ -87,6 +87,8 @@ list(APPEND CoreExtra
 
 list(APPEND CoreExtra
 	MIPS/PPC/PpcCompFPU.cpp
+	MIPS/PPC/PpcIRRegCache.cpp
+	MIPS/PPC/PpcIRRegCache.h
 	MIPS/PPC/PpcJit.cpp
 	MIPS/PPC/PpcJit.h
 )

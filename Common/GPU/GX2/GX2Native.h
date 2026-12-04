@@ -33,6 +33,8 @@ public:
 
 	// Call after drawing with GX2 directly: thin3d sets all of its state again on its next draw.
 	virtual void ExternalStateChanged() = 0;
+	// Incremented whenever thin3d changes GX2 state itself.
+	virtual uint32_t StateEpoch() const = 0;
 };
 
 // Vulkan GLSL -> the GLSL 4.50 that CafeGLSL (Mesa, OpenGL rules) accepts: drop the descriptor set
