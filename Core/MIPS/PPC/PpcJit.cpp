@@ -49,11 +49,8 @@ static constexpr int MIN_BLOCK_EXIT_LEN = 4;
 // Room for the li/lis+ori of a PC and a b, which is what InvalidateBlock writes.
 static constexpr int MIN_BLOCK_NORMAL_LEN = 12;
 
-// Stack frame of the dispatcher: back chain, LR save word for callees, r14-r31, f14-f31, 8-byte temp.
-static constexpr int SAVED_GPRS = 32 - 14;
-static constexpr int SAVED_FPRS = 32 - 14;
-static constexpr int FPR_SAVE_OFFSET = 8 + SAVED_GPRS * 4;
-static constexpr int FRAME_SIZE = (FPR_SAVE_OFFSET + SAVED_FPRS * 8 + 8 + 15) & ~15;
+static constexpr int FPR_SAVE_OFFSET = PPC_FPR_SAVE_OFFSET;
+static constexpr int FRAME_SIZE = PPC_FRAME_SIZE;
 
 static_assert(offsetof(MIPSState, downcount) < 0x8000, "downcount must be reachable by d-form");
 static_assert(offsetof(MIPSState, pc) < 0x8000, "pc must be reachable by d-form");
@@ -369,6 +366,34 @@ bool PpcJitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *instr
 
 	std::vector<const u8 *> &addresses = irAddresses_;
 	addresses.clear();
+	static std::unordered_set<u32> dumpedHotBlocks;
+	static constexpr u32 kHotPCs[] = { 0x089a0dc8, 0x088457c0, 0x08845d58, 0x0880dd1c };
+	if (dumpedHotBlocks.size() < 16) {
+		bool match = false;
+		for (u32 hot : kHotPCs) {
+			if (startPC <= hot && hot < startPC + 0x200) {
+				match = true;
+				break;
+			}
+		}
+		if (!match) {
+			for (int i = 0; i < count; ++i) {
+				const u32 c = instructions[i].constant;
+				if (c == 0x089a0dc8 || c == 0x088457c0 || c == 0x08845d58 || c == 0x0880dd1c) {
+					match = true;
+					break;
+				}
+			}
+		}
+		if (match && dumpedHotBlocks.insert(startPC).second) {
+			NOTICE_LOG(Log::JIT, "HotBlock %08x (%d IR insts):", startPC, count);
+			for (int i = 0; i < count && i < 64; ++i) {
+				char dis[128];
+				DisassembleIR(dis, sizeof(dis), instructions[i]);
+				NOTICE_LOG(Log::JIT, "  [%d] %s", i, dis);
+			}
+		}
+	}
 	regs_.Start(startPC, instructions, count);
 	for (int i = 0; i < count; ++i) {
 		regs_.SetIRIndex(i);
@@ -431,6 +456,8 @@ void PpcJitBackend::WriteConstExit(uint32_t pc) {
 			ReserveCodeSpace(MIN_BLOCK_EXIT_LEN - len);
 			len = MIN_BLOCK_EXIT_LEN;
 		}
+		if (pc > compilingStartPC_)
+			forwardExitOffsets_.insert(exitStart);
 		AddLinkableExit(compilingBlockNum_, pc, exitStart, len);
 	}
 }
@@ -442,7 +469,9 @@ void PpcJitBackend::OverwriteExit(int srcOffset, int len, int block_num) {
 	if (nativeBlock) {
 		u8 *writable = GetWritablePtrFromCodePtr(GetBasePtr()) + srcOffset;
 		PpcEmitter emitter(GetBasePtr() + srcOffset, writable);
-		emitter.B(GetBasePtr() + nativeBlock->checkedOffset);
+		bool isForward = forwardExitOffsets_.find(srcOffset) != forwardExitOffsets_.end();
+		int targetOffset = (isForward && nativeBlock->entryOffset != 0) ? nativeBlock->entryOffset : nativeBlock->checkedOffset;
+		emitter.B(GetBasePtr() + targetOffset);
 		int bytesWritten = (int)(emitter.GetWritableCodePtr() - writable);
 		if (bytesWritten < len)
 			emitter.ReserveCodeSpace(len - bytesWritten);
@@ -454,6 +483,7 @@ void PpcJitBackend::ClearAllBlocks() {
 	const size_t end = ClearCodeSpace(jitStartOffset_);
 	FlushIcacheSection(region + jitStartOffset_, region + end);
 	EraseAllLinks(-1);
+	forwardExitOffsets_.clear();
 }
 
 void PpcJitBackend::InvalidateBlock(int block_num) {
@@ -473,6 +503,10 @@ void PpcJitBackend::InvalidateBlock(int block_num) {
 		emitter.FlushIcache();
 	}
 
+	if (nativeBlock) {
+		for (int i = 0; i < nativeBlock->numExits; ++i)
+			forwardExitOffsets_.erase(nativeBlock->exits[i].offset);
+	}
 	EraseAllLinks(block_num);
 }
 
@@ -589,9 +623,9 @@ void PpcJitBackend::CompIR_Arith(IRInst inst) {
 			ADDI32(d, s1, c);
 			break;
 		}
+		regs_.SpillLockGPR(inst.src1, inst.src2);
 		PpcReg s1 = regs_.MapGPR(inst.src1);
 		PpcReg s2 = regs_.MapGPR(inst.src2);
-		regs_.SpillLockGPR(inst.src1, inst.src2);
 		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
 		if (inst.op == IROp::Add)
 			ADD(d, s1, s2);
@@ -647,9 +681,9 @@ void PpcJitBackend::CompIR_Logic(IRInst inst) {
 			regs_.SetGPRImm(inst.dest, r);
 			break;
 		}
+		regs_.SpillLockGPR(inst.src1, inst.src2);
 		PpcReg s1 = regs_.MapGPR(inst.src1);
 		PpcReg s2 = regs_.MapGPR(inst.src2);
-		regs_.SpillLockGPR(inst.src1, inst.src2);
 		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
 		if (inst.op == IROp::And)
 			AND(d, s1, s2);
@@ -820,9 +854,9 @@ void PpcJitBackend::CompIR_Shift(IRInst inst) {
 			regs_.SetGPRImm(inst.dest, res);
 			break;
 		}
+		regs_.SpillLockGPR(inst.src1, inst.src2);
 		PpcReg s1 = regs_.MapGPR(inst.src1);
 		PpcReg s2 = regs_.MapGPR(inst.src2);
-		regs_.SpillLockGPR(inst.src1, inst.src2);
 		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
 		// MIPS only uses the low 5 bits; slw and friends use 6.
 		ANDI_(SCRATCH2, s2, 31);
@@ -890,6 +924,7 @@ void PpcJitBackend::CompIR_Compare(IRInst inst) {
 			regs_.SetGPRImm(inst.dest, inst.op == IROp::Slt ? ((s32)a < (s32)b ? 1 : 0) : (a < b ? 1 : 0));
 			return;
 		}
+		regs_.SpillLockGPR(inst.src1, inst.src2);
 		PpcReg s1 = regs_.MapGPR(inst.src1);
 		PpcReg s2 = regs_.MapGPR(inst.src2);
 		if (inst.op == IROp::Slt)
@@ -937,9 +972,9 @@ void PpcJitBackend::CompIR_Compare(IRInst inst) {
 	}
 
 	// cr0.lt is bit 0 of the cr: rotate it down to bit 31.
+	MFCR(SCRATCH1);
 	PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
-	MFCR(d);
-	RLWINM(d, d, 1, 31, 31);
+	RLWINM(d, SCRATCH1, 1, 31, 31);
 }
 
 void PpcJitBackend::CompIR_CondAssign(IRInst inst) {
@@ -963,10 +998,10 @@ void PpcJitBackend::CompIR_CondAssign(IRInst inst) {
 			}
 			break;
 		}
+		regs_.SpillLockGPR(inst.src1, inst.src2);
 		PpcReg s1 = regs_.MapGPR(inst.src1);
 		PpcReg s2 = regs_.MapGPR(inst.src2);
-		regs_.SpillLockGPR(inst.src1, inst.src2);
-		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::INIT);
+		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::DIRTY);
 		CMPWI(s1, 0);
 		FixupBranch skip = BC(inst.op == IROp::MovZ ? CondNE() : CondEQ());
 		if (d != s2)
@@ -978,9 +1013,9 @@ void PpcJitBackend::CompIR_CondAssign(IRInst inst) {
 	case IROp::Max:
 	case IROp::Min:
 	{
+		regs_.SpillLockGPR(inst.src1, inst.src2);
 		PpcReg s1 = regs_.MapGPR(inst.src1);
 		PpcReg s2 = regs_.MapGPR(inst.src2);
-		regs_.SpillLockGPR(inst.src1, inst.src2);
 		PpcReg d = regs_.MapGPR(inst.dest, MIPSMap::NOINIT);
 		CMPW(s1, s2);
 		if (d == s1) {
@@ -1063,18 +1098,62 @@ void PpcJitBackend::CompIR_Div(IRInst inst) {
 	case IROp::Div:
 	case IROp::DivU:
 	{
+		regs_.SpillLockGPR(inst.src1, inst.src2);
 		PpcReg s1 = regs_.MapGPR(inst.src1);
 		PpcReg s2 = regs_.MapGPR(inst.src2);
-		regs_.SpillLockGPR(inst.src1, inst.src2);
 		PpcReg lo = regs_.MapGPR(IRREG_LO, MIPSMap::NOINIT);
 		regs_.SpillLockGPR(IRREG_LO);
 		PpcReg hi = regs_.MapGPR(IRREG_HI, MIPSMap::NOINIT);
-		if (inst.op == IROp::Div)
+		if (inst.op == IROp::Div) {
+			CMPWI(s2, 0);
+			FixupBranch notZero = BC(CondNE());
+			// s2 == 0: LO = (s1 < 0) ? 1 : -1, HI = s1
+			CMPWI(s1, 0);
+			LI(lo, -1);
+			FixupBranch nonNeg = BC(CondGE());
+			LI(lo, 1);
+			SetJumpTarget(nonNeg);
+			MR(hi, s1);
+			FixupBranch doneZero = B();
+
+			SetJumpTarget(notZero);
+			// s2 == -1 && s1 == 0x80000000: LO = 0x80000000, HI = 0
+			CMPWI(s2, -1);
+			FixupBranch normalDiv = BC(CondNE());
+			LIS(SCRATCH1, (s16)0x8000);
+			CMPW(s1, SCRATCH1);
+			FixupBranch normalDiv2 = BC(CondNE());
+			MR(lo, SCRATCH1);
+			LI(hi, 0);
+			FixupBranch doneOverflow = B();
+
+			SetJumpTarget(normalDiv);
+			SetJumpTarget(normalDiv2);
 			DIVW(lo, s1, s2);
-		else
+			MULLW(SCRATCH1, lo, s2);
+			SUB(hi, s1, SCRATCH1);
+
+			SetJumpTarget(doneZero);
+			SetJumpTarget(doneOverflow);
+		} else {
+			CMPWI(s2, 0);
+			FixupBranch notZero = BC(CondNE());
+			// s2 == 0: LO = (s1 <= 0xFFFF) ? 0xFFFF : 0xFFFFFFFF, HI = s1
+			CMPLWI(s1, 0xFFFF);
+			LI(lo, -1);
+			FixupBranch gtFFFF = BC(CondGT());
+			MOVI2R(lo, 0xFFFF);
+			SetJumpTarget(gtFFFF);
+			MR(hi, s1);
+			FixupBranch doneZero = B();
+
+			SetJumpTarget(notZero);
 			DIVWU(lo, s1, s2);
-		MULLW(SCRATCH1, lo, s2);
-		SUB(hi, s1, SCRATCH1);
+			MULLW(SCRATCH1, lo, s2);
+			SUB(hi, s1, SCRATCH1);
+
+			SetJumpTarget(doneZero);
+		}
 		break;
 	}
 	default:
@@ -1236,6 +1315,7 @@ void PpcJitBackend::CompIR_ExitIf(IRInst inst) {
 			PpcReg s1 = regs_.MapGPR(inst.src1);
 			CMPWI(s1, 0);
 		} else {
+			regs_.SpillLockGPR(inst.src1, inst.src2);
 			PpcReg s1 = regs_.MapGPR(inst.src1);
 			PpcReg s2 = regs_.MapGPR(inst.src2);
 			CMPW(s1, s2);

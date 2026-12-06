@@ -435,10 +435,7 @@ int main(int argc, char **argv) {
 
 	const char *args[] = { "PPSSPP" };
 	CommandLineOptions opts{};
-	const char *kAutoRom = "fs:/vol/external01/rom/PSP/Strikers_1945_Plus_Portable_USA_PSN_PSP-HR.iso";
-	struct stat romSt{};
-	if (stat(kAutoRom, &romSt) == 0)
-		opts.bootFilenames.push_back(kAutoRom);
+	// Auto-load ROM disabled: boot into PPSSPP menu so any game can be selected.
 	NativeInit(1, args, opts, kAppDir, kMemstickDir, nullptr);
 	g_logManager.SetFileLogPath(Path(std::string(kMemstickDir) + "/ppsspp_log.txt"));
 	g_logManager.SetOutputsEnabled(LogOutput::File);

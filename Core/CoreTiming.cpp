@@ -28,6 +28,9 @@
 
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeList.h"
+#if PPSSPP_PLATFORM(WIIU)
+#include "GPU/GPUCommon.h"
+#endif
 #include "Core/CoreTiming.h"
 #include "Core/Core.h"
 #include "Core/Instance.h"
@@ -459,6 +462,12 @@ void Advance(MIPSState *mips) {
 	RunOtherCPUs(cyclesExecuted);
 	globalTimer += cyclesExecuted;
 	mips->downcount = slicelength;
+
+#if PPSSPP_PLATFORM(WIIU)
+	if (gpu) {
+		gpu->DrainPendingGeEvents();
+	}
+#endif
 
 	// Keep in step with the other instances. Before the deadline below, so one stopping there has
 	// still told the others it got this far.

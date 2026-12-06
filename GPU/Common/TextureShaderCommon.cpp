@@ -170,9 +170,16 @@ ClutTexture ClutTextureCache::GetClutTexture(GEPaletteFormat clutFormat, const u
 	// Simplistic, but works well enough.
 	u32 clutId = clutHash ^ (uint32_t)clutFormat;
 
+	if (lastClutTex_ && clutId == lastClutId_) {
+		lastClutTex_->lastFrame = gpuStats.totals.numFlips;
+		return *lastClutTex_;
+	}
+
 	auto oldtex = texCache_.find(clutId);
 	if (oldtex != texCache_.end()) {
 		oldtex->second->lastFrame = gpuStats.totals.numFlips;
+		lastClutId_ = clutId;
+		lastClutTex_ = oldtex->second;
 		return *oldtex->second;
 	}
 
@@ -190,21 +197,32 @@ ClutTexture ClutTextureCache::GetClutTexture(GEPaletteFormat clutFormat, const u
 	desc.format = Draw::DataFormat::R8G8B8A8_UNORM;  // TODO: Also support an BGR format. We won't bother with the 16-bit formats here.
 
 	uint8_t convTemp[2048]{};
+#if COMMON_BIG_ENDIAN
+	u16 swappedClut[512];
+	const u16 *src16 = (const u16 *)rawClut;
+	if (clutFormat != GEPaletteFormat::GE_CMODE_32BIT_ABGR8888) {
+		for (int i = 0; i < maxClutEntries; i++)
+			swappedClut[i] = __builtin_bswap16(src16[i]);
+		src16 = swappedClut;
+	}
+#else
+	const u16 *src16 = (const u16 *)rawClut;
+#endif
 
 	switch (clutFormat) {
 	case GEPaletteFormat::GE_CMODE_32BIT_ABGR8888:
 		desc.initData.push_back((const uint8_t *)rawClut);
 		break;
 	case GEPaletteFormat::GE_CMODE_16BIT_BGR5650:
-		ConvertRGB565ToRGBA8888((u32 *)convTemp, (const u16 *)rawClut, maxClutEntries);
+		ConvertRGB565ToRGBA8888((u32 *)convTemp, src16, maxClutEntries);
 		desc.initData.push_back(convTemp);
 		break;
 	case GEPaletteFormat::GE_CMODE_16BIT_ABGR5551:
-		ConvertRGBA5551ToRGBA8888((u32 *)convTemp, (const u16 *)rawClut, maxClutEntries);
+		ConvertRGBA5551ToRGBA8888((u32 *)convTemp, src16, maxClutEntries);
 		desc.initData.push_back(convTemp);
 		break;
 	case GEPaletteFormat::GE_CMODE_16BIT_ABGR4444:
-		ConvertRGBA4444ToRGBA8888((u32 *)convTemp, (const u16 *)rawClut, maxClutEntries);
+		ConvertRGBA4444ToRGBA8888((u32 *)convTemp, src16, maxClutEntries);
 		desc.initData.push_back(convTemp);
 		break;
 	}
@@ -248,10 +266,13 @@ ClutTexture ClutTextureCache::GetClutTexture(GEPaletteFormat clutFormat, const u
 	tex->lastFrame = gpuStats.totals.numFlips;
 
 	texCache_[clutId] = tex;
+	lastClutId_ = clutId;
+	lastClutTex_ = tex;
 	return *tex;
 }
 
 void ClutTextureCache::Clear() {
+	lastClutTex_ = nullptr;
 	for (auto tex = texCache_.begin(); tex != texCache_.end(); ++tex) {
 		if (tex->second->texture) {
 			tex->second->texture->Release();
@@ -264,6 +285,9 @@ void ClutTextureCache::Clear() {
 void ClutTextureCache::Decimate() {
 	for (auto tex = texCache_.begin(); tex != texCache_.end(); ) {
 		if (tex->second->lastFrame + DEPAL_TEXTURE_OLD_AGE < gpuStats.totals.numFlips) {
+			if (tex->second == lastClutTex_) {
+				lastClutTex_ = nullptr;
+			}
 			if (tex->second->texture) {
 				tex->second->texture->Release();
 			}

@@ -27,6 +27,7 @@
 
 #include "Common/Math/CrossSIMD.h"
 #include "Common/Profiler/Profiler.h"
+#include "Common/Swap.h"
 #include "GPU/Common/SplineCommon.h"
 #include "GPU/Common/DrawEngineCommon.h"
 #include "GPU/Common/SoftwareTransformCommon.h"
@@ -1194,7 +1195,11 @@ public:
 		const Vec4F32 one = Vec4F32::Splat(1.0f);
 		const Vec4F32 minusOne = Vec4F32::Splat(-1.0f);
 		const Vec4F32 zero = Vec4F32::Zero();
+		#if COMMON_BIG_ENDIAN
+		const Vec4F32 defcolor = Vec4F32FromBits(Vec4S32::Splat((int)bswap32(points.defcolor)));
+#else
 		const Vec4F32 defcolor = Vec4F32FromBits(Vec4S32::Splat((int)points.defcolor));
+#endif
 		const Vec4F32 uScale = Vec4F32::Splat(output.uvScale.uScale), uOff = Vec4F32::Splat(output.uvScale.uOff);
 		const Vec4F32 vScale = Vec4F32::Splat(output.uvScale.vScale), vOff = Vec4F32::Splat(output.uvScale.vOff);
 		// Lanes that had an alpha below 255, among those that are stored.
@@ -1276,7 +1281,11 @@ public:
 							for (int i = 0; i < 4; i++) {
 								c[i] = Vec4S32FromF32Round(SampleU(col, i, bu).Clamp(0.0f, 255.0f));
 							}
+							#if COMMON_BIG_ENDIAN
+							color = Vec4F32FromBits(c[3] | c[2].Shl<8>() | c[1].Shl<16>() | c[0].Shl<24>());
+#else
 							color = Vec4F32FromBits(c[0] | c[1].Shl<8>() | c[2].Shl<16>() | c[3].Shl<24>());
+#endif
 							const Vec4S32 stored = Vec4S32::Splat(surface.tess_u - tile_u + 1).CompareGt(lanes);
 							partialAlpha = partialAlpha | (c[3].CompareLt(Vec4S32::Splat(255)) & stored);
 						} else {
@@ -1478,6 +1487,8 @@ void DrawEngineCommon::SubmitCurve(const void *control_points, const void *indic
 	vertTypeID = GetVertTypeID(vertTypeWithIndex16, gstate.getUVGenMode());
 	int generatedBytesRead;
 	if (output.count) {
+		// SubmitPrim/GetIndexBounds read GE_VTYPE_IDX_16BIT indices as little-endian u16_le.
+		SwapS16ToLE(output.indices, output.count);
 		ClipInfoFlags flags = clipInfoFlags;
 		if (predecoded) {
 			VertexDecoder *dec = GetVertexDecoder(vertTypeID);

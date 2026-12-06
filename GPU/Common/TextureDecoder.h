@@ -159,6 +159,32 @@ inline void DeIndexTexture4(/*WRITEONLY*/ ClutT *dest, const u8 *indexed, int le
 
 	ClutT alphaSum = (ClutT)(-1);
 	if (nakedIndex) {
+		while (length >= 8) {
+			u8 i0 = indexed[0];
+			u8 i1 = indexed[1];
+			u8 i2 = indexed[2];
+			u8 i3 = indexed[3];
+			indexed += 4;
+			ClutT c0 = clut[i0 & 0xf];
+			ClutT c1 = clut[i0 >> 4];
+			ClutT c2 = clut[i1 & 0xf];
+			ClutT c3 = clut[i1 >> 4];
+			ClutT c4 = clut[i2 & 0xf];
+			ClutT c5 = clut[i2 >> 4];
+			ClutT c6 = clut[i3 & 0xf];
+			ClutT c7 = clut[i3 >> 4];
+			dest[0] = c0;
+			dest[1] = c1;
+			dest[2] = c2;
+			dest[3] = c3;
+			dest[4] = c4;
+			dest[5] = c5;
+			dest[6] = c6;
+			dest[7] = c7;
+			dest += 8;
+			alphaSum &= c0 & c1 & c2 & c3 & c4 & c5 & c6 & c7;
+			length -= 8;
+		}
 		while (length >= 2) {
 			u8 index = *indexed++;
 			ClutT color0 = clut[index & 0xf];

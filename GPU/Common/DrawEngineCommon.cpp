@@ -446,8 +446,131 @@ static bool ReachesPastDepthRange(float minProjZ, float maxProjZ) {
 	return (depthRangeMin != 0 && minProjZ < depthRangeMin) || (depthRangeMax != 0xFFFF && maxProjZ > depthRangeMax);
 }
 
+#if PPSSPP_PLATFORM(WIIU)
+namespace {
+struct WiiUNormLUTs {
+	alignas(32) float s8Norm128[256];
+	alignas(32) float s8Hi32768[256];
+	alignas(32) float u8Lo32768[256];
+	WiiUNormLUTs() {
+		for (int i = 0; i < 256; i++) {
+			s8Norm128[i] = (float)(s8)i * (1.0f / 128.0f);
+			s8Hi32768[i] = (float)(s8)i * (256.0f / 32768.0f);
+			u8Lo32768[i] = (float)i * (1.0f / 32768.0f);
+		}
+	}
+};
+static const WiiUNormLUTs g_wiiuBboxLUTs;
+}  // namespace
+#endif
+
 template<u32 posFmt, u32 idxFmt>
 static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, bool cpuCullSupported, ClipInfoFlags *clipInfoFlags) {
+#if PPSSPP_PLATFORM(WIIU)
+	const int stride = dec->VertexSize();
+	const s8 *srcdata = (const s8 *)vdata + dec->posoff;
+	const float vpZScale = gstate.getViewportZScale();
+	const bool depthClip = gstate.isDepthClipEnabled();
+
+	const float m00 = cullMatrix[0], m01 = cullMatrix[1], m02 = cullMatrix[2], m03 = cullMatrix[3];
+	const float m10 = cullMatrix[4], m11 = cullMatrix[5], m12 = cullMatrix[6], m13 = cullMatrix[7];
+	const float m20 = cullMatrix[8], m21 = cullMatrix[9], m22 = cullMatrix[10], m23 = cullMatrix[11];
+	const float m30 = cullMatrix[12], m31 = cullMatrix[13], m32 = cullMatrix[14], m33 = cullMatrix[15];
+
+	int anyLeft = 0, anyRight = 0, anyTop = 0, anyBottom = 0;
+	int anyNear = 0, anyFar = 0, anyOutZ = 0, anyBehind = 0;
+	float minProjZ = FLT_MAX;
+	float maxProjZ = -FLT_MAX;
+
+	auto loadPos = [](const s8 *vp, float &vx, float &vy, float &vz) {
+		if constexpr (posFmt == GE_VTYPE_POS_8BIT) {
+			const u8 *p = (const u8 *)vp;
+			vx = g_wiiuBboxLUTs.s8Norm128[p[0]];
+			vy = g_wiiuBboxLUTs.s8Norm128[p[1]];
+			vz = g_wiiuBboxLUTs.s8Norm128[p[2]];
+		} else if constexpr (posFmt == GE_VTYPE_POS_16BIT) {
+			const u8 *p = (const u8 *)vp;
+			vx = g_wiiuBboxLUTs.s8Hi32768[p[1]] + g_wiiuBboxLUTs.u8Lo32768[p[0]];
+			vy = g_wiiuBboxLUTs.s8Hi32768[p[3]] + g_wiiuBboxLUTs.u8Lo32768[p[2]];
+			vz = g_wiiuBboxLUTs.s8Hi32768[p[5]] + g_wiiuBboxLUTs.u8Lo32768[p[4]];
+		} else {
+			const float_le *p = (const float_le *)vp;
+			vx = p[0];
+			vy = p[1];
+			vz = p[2];
+		}
+	};
+
+	int i = 0;
+	for (; i < vertexCount; ++i) {
+		const s8 *vp = BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i);
+		float vx, vy, vz;
+		loadPos(vp, vx, vy, vz);
+
+		const float x = (vx * m00 + vy * m10) + (vz * m20 + m30);
+		const float y = (vx * m01 + vy * m11) + (vz * m21 + m31);
+		const float z = (vx * m02 + vy * m12) + (vz * m22 + m32);
+		const float w = (vx * m03 + vy * m13) + (vz * m23 + m33);
+		if (x + w >= 0.0f) anyLeft = 1;
+		if (w - x >= 0.0f) anyRight = 1;
+		if (y + w >= 0.0f) anyTop = 1;
+		if (w - y >= 0.0f) anyBottom = 1;
+
+		float invW;
+		__asm__("fres %0, %1" : "=f"(invW) : "f"(w));
+		invW = invW * (2.0f - w * invW);
+		const float deltaZ = invW * 0.0000304f;
+		const float nearDist = (z + w) + deltaZ;
+		const float farDist = (w - z) + deltaZ;
+		if (nearDist >= 0.0f) anyNear = 1;
+		if (farDist >= 0.0f) anyFar = 1;
+		if (nearDist < 0.0f || farDist < 0.0f) anyOutZ = 1;
+		const bool behind = (z + w) < 0.0f;
+		if (behind) anyBehind = 1;
+		if (!(depthClip && behind)) {
+			const float pz = (vpZScale * z) * invW;
+			if (pz < minProjZ) minProjZ = pz;
+			if (pz > maxProjZ) maxProjZ = pz;
+		}
+		if (anyLeft & anyRight & anyTop & anyBottom) {
+			++i;
+			break;
+		}
+	}
+
+	// Once all 4 XY clip planes have a vertex inside, X and Y are dead: only Z and W matter.
+	for (; i < vertexCount; ++i) {
+		const s8 *vp = BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i);
+		float vx, vy, vz;
+		loadPos(vp, vx, vy, vz);
+
+		const float z = (vx * m02 + vy * m12) + (vz * m22 + m32);
+		const float w = (vx * m03 + vy * m13) + (vz * m23 + m33);
+
+		float invW;
+		__asm__("fres %0, %1" : "=f"(invW) : "f"(w));
+		invW = invW * (2.0f - w * invW);
+		const float deltaZ = invW * 0.0000304f;
+		const float nearDist = (z + w) + deltaZ;
+		const float farDist = (w - z) + deltaZ;
+		if (nearDist >= 0.0f) anyNear = 1;
+		if (farDist >= 0.0f) anyFar = 1;
+		if (nearDist < 0.0f || farDist < 0.0f) anyOutZ = 1;
+		const bool behind = (z + w) < 0.0f;
+		if (behind) anyBehind = 1;
+		if (!(depthClip && behind)) {
+			const float pz = (vpZScale * z) * invW;
+			if (pz < minProjZ) minProjZ = pz;
+			if (pz > maxProjZ) maxProjZ = pz;
+		}
+	}
+
+	if (!anyLeft || !anyRight || !anyTop || !anyBottom || !anyNear || !anyFar) {
+		return false;
+	}
+	const Vec4S32 anyOutsideZ = anyOutZ ? Vec4S32::Splat(-1) : Vec4S32::Zero();
+	const Vec4S32 anyBehindNear = anyBehind ? Vec4S32::Splat(-1) : Vec4S32::Zero();
+#else
 	// Four vertices at a time, one per lane. Past the end, the last vertex fills the lanes, which changes nothing.
 	// The matrix stays in four registers, multiplied by lane. Splatted, it took sixteen, and was reloaded from the
 	// stack every iteration.
@@ -532,6 +655,7 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
 		if (maxZ[i] > maxProjZ)
 			maxProjZ = maxZ[i];
 	}
+#endif
 
 	const float vpZOffset = gstate.getViewportZCenter();
 	minProjZ += vpZOffset;
@@ -644,6 +768,11 @@ void DrawEngineCommon::CheckSkinnedMinMaxZ(bool useHWTransform) {
 		clipInfoFlags_ |= ClipInfoFlags::MinMaxZDiscard;
 		return;
 	}
+	const int depthRangeMin = gstate.getDepthRangeMin();
+	const int depthRangeMax = gstate.getDepthRangeMax();
+	if (depthRangeMin == 0 && depthRangeMax == 0xFFFF) {
+		return;
+	}
 
 	// Into decoded_, where the backends put skinned vertices anyway. Then the screen Z of each, as in
 	// TestBoundingBoxFast: four at a time, and only z and w.
@@ -654,6 +783,43 @@ void DrawEngineCommon::CheckSkinnedMinMaxZ(bool useHWTransform) {
 	}
 	const DecVtxFormat &fmt = dec_->GetDecVtxFmt();
 	const float *m = gstate_c.cullMatrix;
+#if PPSSPP_PLATFORM(WIIU)
+	const float m02 = m[2], m12 = m[6], m22 = m[10], m32 = m[14];
+	const float m03 = m[3], m13 = m[7], m23 = m[11], m33 = m[15];
+	const float vpZScale = gstate.getViewportZScale();
+	const float vpZOffset = gstate.getViewportZCenter();
+	const bool depthClip = gstate.isDepthClipEnabled();
+	const float fMin = (float)depthRangeMin;
+	const float fMax = (float)depthRangeMax;
+	const s8 *p = (const s8 *)decoded_ + fmt.posoff;
+	const int stride = fmt.stride;
+	bool anyBehind = false;
+	for (int i = 0; i < count; ++i, p += stride) {
+		const float *v = (const float *)p;
+		const float z = (v[0] * m02 + v[1] * m12) + (v[2] * m22 + m32);
+		const float w = (v[0] * m03 + v[1] * m13) + (v[2] * m23 + m33);
+		const bool behind = (z + w) < 0.0f;
+		if (behind) {
+			anyBehind = true;
+			if (depthClip)
+				continue;
+		}
+		float invW;
+		__asm__("fres %0, %1" : "=f"(invW) : "f"(w));
+		invW = invW * (2.0f - w * invW);
+		const float pz = (vpZScale * z) * invW + vpZOffset;
+		if ((depthRangeMin != 0 && pz < fMin) || (depthRangeMax != 0xFFFF && pz > fMax)) {
+			clipInfoFlags_ |= ClipInfoFlags::MinMaxZDiscard;
+			return;
+		}
+	}
+	if (depthClip && anyBehind) {
+		const float nearZ = vpZOffset - vpZScale;
+		if ((depthRangeMin != 0 && nearZ < fMin) || (depthRangeMax != 0xFFFF && nearZ > fMax)) {
+			clipInfoFlags_ |= ClipInfoFlags::MinMaxZDiscard;
+		}
+	}
+#else
 	const Vec4F32 col0 = Vec4F32::Load(m);
 	const Vec4F32 col1 = Vec4F32::Load(m + 4);
 	const Vec4F32 col2 = Vec4F32::Load(m + 8);
@@ -712,6 +878,7 @@ void DrawEngineCommon::CheckSkinnedMinMaxZ(bool useHWTransform) {
 	if (ReachesPastDepthRange(minProjZ, maxProjZ)) {
 		clipInfoFlags_ |= ClipInfoFlags::MinMaxZDiscard;
 	}
+#endif
 }
 
 bool DrawEngineCommon::TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, u32 vertType, ClipInfoFlags *flags, bool cpuCullSupported) {

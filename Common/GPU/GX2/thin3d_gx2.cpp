@@ -33,6 +33,7 @@
 
 #include <coreinit/memdefaultheap.h>
 #include <gx2/clear.h>
+#include "Common/GPU/GX2/GX2CmdQueue.h"
 #include <gx2/context.h>
 #include <gx2/display.h>
 #include <gx2/draw.h>
@@ -421,7 +422,7 @@ public:
 			for (int y = 0; y < height_; y++)
 				memcpy(dst + y * RowBytes(), data + y * srcStride, srcStride);
 		}
-		GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, tex.surface.image, tex.surface.imageSize);
+		GX2Q_Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, tex.surface.image, tex.surface.imageSize);
 	}
 
 	void UploadRegion(const TextureRegionUpdate &r) {
@@ -485,7 +486,7 @@ public:
 		color.surface.image = AllocGPU(color.surface.imageSize, color.surface.alignment);
 		if (!color.surface.image)
 			return false;
-		GX2Invalidate(GX2_INVALIDATE_MODE_CPU, color.surface.image, color.surface.imageSize);
+		GX2Q_Invalidate(GX2_INVALIDATE_MODE_CPU, color.surface.image, color.surface.imageSize);
 
 		// A texture view of the same memory, for BindFramebufferAsTexture.
 		memset(&colorTex, 0, sizeof(colorTex));
@@ -514,7 +515,7 @@ public:
 			depth.surface.image = AllocGPU(depth.surface.imageSize, depth.surface.alignment);
 			if (!depth.surface.image)
 				return false;
-			GX2Invalidate(GX2_INVALIDATE_MODE_CPU, depth.surface.image, depth.surface.imageSize);
+			GX2Q_Invalidate(GX2_INVALIDATE_MODE_CPU, depth.surface.image, depth.surface.imageSize);
 		}
 		return true;
 	}
@@ -616,7 +617,8 @@ public:
 	GX2InputLayout *input = nullptr;
 
 	// thin3d texture slot -> GX2 sampler location (the binding in the shader).
-	int samplerLocation[MAX_TEXTURE_SLOTS];
+	static constexpr int kMaxGX2TextureSlots = 4;
+	int samplerLocation[kMaxGX2TextureSlots];
 	// Where the dynamic uniform buffer goes, -1 if a stage has none.
 	int vsUniformLocation = -1;
 	int psUniformLocation = -1;
@@ -657,7 +659,7 @@ static bool BuildFetchShader(GX2Pipeline *p, const InputLayoutDesc &desc) {
 	if (!p->fetchProgram)
 		return false;
 	GX2InitFetchShaderEx(&p->fetch, p->fetchProgram, (uint32_t)streams.size(), streams.data(), GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
-	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, p->fetchProgram, size);
+	GX2Q_Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, p->fetchProgram, size);
 	p->stride = desc.stride;
 	return true;
 }
@@ -737,8 +739,8 @@ public:
 	uint8_t *AllocScratch(size_t size, size_t align) override { return scratch_[slot_].Alloc(size, align); }
 	// Which ring, and how many times it was started over.
 	uint32_t ScratchGeneration() const override { return (scratch_[slot_].Generation() << 1) | (uint32_t)slot_; }
-	const GX2Texture *BoundTexture(int slot) const override { return slot >= 0 && slot < (int)MAX_TEXTURE_SLOTS ? boundTextures_[slot] : nullptr; }
-	const GX2Sampler *BoundSampler(int slot) const override { return slot >= 0 && slot < (int)MAX_TEXTURE_SLOTS ? boundSamplers_[slot] : nullptr; }
+	const GX2Texture *BoundTexture(int slot) const override { return slot >= 0 && slot < GX2Pipeline::kMaxGX2TextureSlots ? boundTextures_[slot] : nullptr; }
+	const GX2Sampler *BoundSampler(int slot) const override { return slot >= 0 && slot < GX2Pipeline::kMaxGX2TextureSlots ? boundSamplers_[slot] : nullptr; }
 	bool TargetHasDepth() const override { return curFB_ ? curFB_->HasDepthStencil() : backDepth_ != nullptr; }
 	void ExternalStateChanged() override {
 		// Shaders, fetch shader, blend/depth/raster state and texture bindings: all set again.
@@ -775,8 +777,8 @@ private:
 	bool pipelineDirty_ = true;
 	uint32_t stateEpoch_ = 1;
 
-	const GX2Texture *boundTextures_[MAX_TEXTURE_SLOTS]{};
-	const GX2Sampler *boundSamplers_[MAX_TEXTURE_SLOTS]{};
+	const GX2Texture *boundTextures_[GX2Pipeline::kMaxGX2TextureSlots]{};
+	const GX2Sampler *boundSamplers_[GX2Pipeline::kMaxGX2TextureSlots]{};
 
 	uint8_t *vertexData_ = nullptr;
 	size_t vertexDataSize_ = 0;
@@ -832,7 +834,7 @@ GX2DrawContext::GX2DrawContext(GX2ColorBuffer *backColor, GX2DepthBuffer *backDe
 	GX2SetRasterizerClipControlEx(TRUE, TRUE, TRUE);
 	SetTarget(nullptr);
 
-	for (int i = 0; i < MAX_TEXTURE_SLOTS; i++) {
+	for (int i = 0; i < GX2Pipeline::kMaxGX2TextureSlots; i++) {
 		boundTextures_[i] = nullptr;
 		boundSamplers_[i] = nullptr;
 	}
@@ -917,8 +919,8 @@ Pipeline *GX2DrawContext::CreateGraphicsPipeline(const PipelineDesc &desc, const
 	p->mode = mode;
 	GX2FixPixelShaderZOrder(p->ps);
 	// The CPU wrote the programs: flush them before the GPU sees them.
-	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, p->vs->program, p->vs->size);
-	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, p->ps->program, p->ps->size);
+	GX2Q_Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, p->vs->program, p->vs->size);
+	GX2Q_Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, p->ps->program, p->ps->size);
 
 	p->input = (GX2InputLayout *)desc.inputLayout;
 	if (p->input) {
@@ -939,11 +941,11 @@ Pipeline *GX2DrawContext::CreateGraphicsPipeline(const PipelineDesc &desc, const
 	if (p->blend) p->blend->AddRef();
 	if (p->raster) p->raster->AddRef();
 
-	for (int i = 0; i < MAX_TEXTURE_SLOTS; i++)
+	for (int i = 0; i < GX2Pipeline::kMaxGX2TextureSlots; i++)
 		p->samplerLocation[i] = i + 1;  // Vulkan's layout: textures from binding 1.
 	for (const SamplerDef &def : desc.samplers) {
 		for (uint32_t i = 0; i < p->ps->samplerVarCount; i++) {
-			if (def.binding < MAX_TEXTURE_SLOTS && def.name && !strcmp(def.name, p->ps->samplerVars[i].name))
+			if (def.binding < GX2Pipeline::kMaxGX2TextureSlots && def.name && !strcmp(def.name, p->ps->samplerVars[i].name))
 				p->samplerLocation[def.binding] = p->ps->samplerVars[i].location;
 		}
 	}
@@ -1001,7 +1003,7 @@ void GX2DrawContext::UpdateBuffer(Buffer *buffer, const uint8_t *data, size_t of
 		TimedDrawDone();
 	}
 	memcpy(buf->data + offset, data, size);
-	GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_CPU | GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER | GX2_INVALIDATE_MODE_UNIFORM_BLOCK), buf->data + offset, (uint32_t)size);
+	GX2Q_Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_CPU | GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER | GX2_INVALIDATE_MODE_UNIFORM_BLOCK), buf->data + offset, (uint32_t)size);
 }
 
 void GX2DrawContext::UpdateTextureLevels(Texture *texture, const uint8_t **data, TextureCallback initDataCallback, int numLevels) {
@@ -1023,34 +1025,46 @@ void GX2DrawContext::UpdateTextureRegions(Texture *texture, int level, const Tex
 		tex->Rename(true);
 	for (int i = 0; i < numRegions; i++)
 		tex->UploadRegion(regions[i]);
-	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, tex->tex.surface.image, tex->tex.surface.imageSize);
+	GX2Q_Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, tex->tex.surface.image, tex->tex.surface.imageSize);
 }
 
 void GX2DrawContext::CopyFramebufferImage(Framebuffer *srcfb, int level, int x, int y, int z, Framebuffer *dstfb, int dstLevel, int dstX, int dstY, int dstZ, int width, int height, int depth, Aspect aspects, const char *tag) {
 	GX2FramebufferObject *src = (GX2FramebufferObject *)PrimaryToNull(srcfb);
 	GX2FramebufferObject *dst = (GX2FramebufferObject *)PrimaryToNull(dstfb);
-	GX2Surface *srcSurface = src ? &src->color.surface : &backColor_->surface;
-	GX2Surface *dstSurface = dst ? &dst->color.surface : &backColor_->surface;
-	if (!(aspects & Aspect::COLOR_BIT))
-		return;  // Depth copies aren't supported (caps).
+	bool copied = false;
 	GX2Rect rect{ x, y, x + width, y + height };
 	GX2Point point{ dstX, dstY };
-	GX2CopySurfaceEx(srcSurface, level, 0, dstSurface, dstLevel, 0, 1, &rect, &point);
-	RestoreState();
+	if (aspects & Aspect::COLOR_BIT) {
+		GX2Surface *srcSurface = src ? &src->color.surface : &backColor_->surface;
+		GX2Surface *dstSurface = dst ? &dst->color.surface : &backColor_->surface;
+		GX2Q_CopySurfaceEx(srcSurface, level, 0, dstSurface, dstLevel, 0, 1, &rect, &point);
+		copied = true;
+	}
+	if (aspects & (Aspect::DEPTH_BIT | Aspect::STENCIL_BIT)) {
+		GX2Surface *srcDepth = src ? (src->depth.surface.image ? &src->depth.surface : nullptr) : (backDepth_ ? &backDepth_->surface : nullptr);
+		GX2Surface *dstDepth = dst ? (dst->depth.surface.image ? &dst->depth.surface : nullptr) : (backDepth_ ? &backDepth_->surface : nullptr);
+		if (srcDepth && dstDepth && srcDepth->format == dstDepth->format) {
+			GX2Q_CopySurfaceEx(srcDepth, level, 0, dstDepth, dstLevel, 0, 1, &rect, &point);
+			copied = true;
+		}
+	}
+	if (copied) {
+		RestoreState();
+	}
 }
 
 void GX2DrawContext::SetTarget(GX2FramebufferObject *fb) {
 	stateEpoch_++;
 	curFB_ = fb;
-	GX2SetColorBuffer(CurColor(), GX2_RENDER_TARGET_0);
+	GX2Q_SetColorBuffer(CurColor(), GX2_RENDER_TARGET_0);
 	GX2DepthBuffer *depth = CurDepth();
 	if (depth)
-		GX2SetDepthBuffer(depth);
+		GX2Q_SetDepthBuffer(depth);
 	int w = CurColor()->surface.width, h = CurColor()->surface.height;
 	viewport_ = Viewport{ 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
 	ApplyViewport();
 	scissor_[0] = 0; scissor_[1] = 0; scissor_[2] = w; scissor_[3] = h;
-	GX2SetScissor(0, 0, w, h);
+	GX2Q_SetScissor(0, 0, w, h);
 }
 
 void GX2DrawContext::BindFramebufferAsRenderTarget(Framebuffer *fbo, const RenderPassInfo &rp, const char *tag) {
@@ -1062,14 +1076,14 @@ void GX2DrawContext::BindFramebufferAsRenderTarget(Framebuffer *fbo, const Rende
 	bool cleared = false;
 	if (rp.color == RPAction::CLEAR) {
 		uint32_t c = rp.clearColor;
-		GX2ClearColor(color, (c & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, ((c >> 16) & 0xFF) / 255.0f, (c >> 24) / 255.0f);
+		GX2Q_ClearColor(color, (c & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, ((c >> 16) & 0xFF) / 255.0f, (c >> 24) / 255.0f);
 		cleared = true;
 	}
 	if (depth && (rp.depth == RPAction::CLEAR || rp.stencil == RPAction::CLEAR)) {
 		uint32_t flags = 0;
 		if (rp.depth == RPAction::CLEAR) flags |= GX2_CLEAR_FLAGS_DEPTH;
 		if (rp.stencil == RPAction::CLEAR) flags |= GX2_CLEAR_FLAGS_STENCIL;
-		GX2ClearDepthStencilEx(depth, rp.clearDepth, rp.clearStencil, (GX2ClearFlags)flags);
+		GX2Q_ClearDepthStencilEx(depth, rp.clearDepth, rp.clearStencil, (GX2ClearFlags)flags);
 		cleared = true;
 	}
 	if (cleared)
@@ -1078,11 +1092,11 @@ void GX2DrawContext::BindFramebufferAsRenderTarget(Framebuffer *fbo, const Rende
 
 void GX2DrawContext::BindFramebufferAsTexture(Framebuffer *fbo, int binding, Aspect aspect, int layer) {
 	GX2FramebufferObject *fb = (GX2FramebufferObject *)PrimaryToNull(fbo);
-	if (!fb || binding >= (int)MAX_TEXTURE_SLOTS || !(aspect & Aspect::COLOR_BIT))
+	if (!fb || binding >= GX2Pipeline::kMaxGX2TextureSlots || !(aspect & Aspect::COLOR_BIT))
 		return;
 	// Make sure rendering to it is finished and visible to the texture unit.
-	GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, fb->color.surface.image, fb->color.surface.imageSize);
-	GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, fb->color.surface.image, fb->color.surface.imageSize);
+	GX2Q_Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, fb->color.surface.image, fb->color.surface.imageSize);
+	GX2Q_Invalidate(GX2_INVALIDATE_MODE_TEXTURE, fb->color.surface.image, fb->color.surface.imageSize);
 	boundTextures_[binding] = &fb->colorTex;
 }
 
@@ -1102,7 +1116,7 @@ void GX2DrawContext::SetScissorRect(int left, int top, int width, int height) {
 	int x1 = std::clamp(left, 0, w), y1 = std::clamp(top, 0, h);
 	int x2 = std::clamp(left + width, x1, w), y2 = std::clamp(top + height, y1, h);
 	scissor_[0] = x1; scissor_[1] = y1; scissor_[2] = x2 - x1; scissor_[3] = y2 - y1;
-	GX2SetScissor(x1, y1, x2 - x1, y2 - y1);
+	GX2Q_SetScissor(x1, y1, x2 - x1, y2 - y1);
 }
 
 void GX2DrawContext::SetViewport(const Viewport &vp) {
@@ -1113,12 +1127,12 @@ void GX2DrawContext::SetViewport(const Viewport &vp) {
 void GX2DrawContext::ApplyViewport() {
 	// Upside down, see the top of the file.
 	const Viewport &vp = viewport_;
-	GX2SetViewport(vp.TopLeftX, vp.TopLeftY + vp.Height, vp.Width, -vp.Height, vp.MinDepth, vp.MaxDepth);
+	GX2Q_SetViewport(vp.TopLeftX, vp.TopLeftY + vp.Height, vp.Width, -vp.Height, vp.MinDepth, vp.MaxDepth);
 }
 
 void GX2DrawContext::SetBlendFactor(float color[4]) {
 	memcpy(blendFactor_, color, sizeof(blendFactor_));
-	GX2SetBlendConstantColor(color[0], color[1], color[2], color[3]);
+	GX2Q_SetBlendConstantColor(color[0], color[1], color[2], color[3]);
 }
 
 void GX2DrawContext::SetStencilParams(uint8_t refValue, uint8_t writeMask, uint8_t compareMask) {
@@ -1129,16 +1143,16 @@ void GX2DrawContext::SetStencilParams(uint8_t refValue, uint8_t writeMask, uint8
 }
 
 void GX2DrawContext::ApplyStencil() {
-	GX2SetStencilMask(stencilCompareMask_, stencilWriteMask_, stencilRef_, stencilCompareMask_, stencilWriteMask_, stencilRef_);
+	GX2Q_SetStencilMask(stencilCompareMask_, stencilWriteMask_, stencilRef_, stencilCompareMask_, stencilWriteMask_, stencilRef_);
 }
 
 void GX2DrawContext::BindSamplerStates(int start, int count, SamplerState **states) {
-	for (int i = 0; i < count && start + i < (int)MAX_TEXTURE_SLOTS; i++)
+	for (int i = 0; i < count && start + i < GX2Pipeline::kMaxGX2TextureSlots; i++)
 		boundSamplers_[start + i] = states[i] ? &((GX2SamplerState *)states[i])->sampler : nullptr;
 }
 
 void GX2DrawContext::BindTextures(int start, int count, Texture **textures, TextureBindFlags flags) {
-	for (int i = 0; i < count && start + i < (int)MAX_TEXTURE_SLOTS; i++) {
+	for (int i = 0; i < count && start + i < GX2Pipeline::kMaxGX2TextureSlots; i++) {
 		GX2TextureObject *tex = (GX2TextureObject *)textures[i];
 		if (tex)
 			tex->lastUsedFrame = frameCount_;
@@ -1147,7 +1161,7 @@ void GX2DrawContext::BindTextures(int start, int count, Texture **textures, Text
 }
 
 void GX2DrawContext::BindNativeTexture(int sampler, void *nativeTexture) {
-	if (sampler < (int)MAX_TEXTURE_SLOTS)
+	if (sampler < GX2Pipeline::kMaxGX2TextureSlots)
 		boundTextures_[sampler] = (const GX2Texture *)nativeTexture;
 }
 
@@ -1171,7 +1185,7 @@ void GX2DrawContext::UpdateDynamicUniformBuffer(const void *ub, size_t size) {
 		dst[i] = __builtin_bswap32(src[i]);
 	for (size_t i = size / 4; i < padded / 4; i++)
 		dst[i] = 0;
-	GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_CPU | GX2_INVALIDATE_MODE_UNIFORM_BLOCK), dst, (uint32_t)padded);
+	DCStoreRangeNoSync(dst, (uint32_t)padded);
 	uniformData_ = (uint8_t *)dst;
 	uniformDataSize_ = padded;
 }
@@ -1180,7 +1194,7 @@ void GX2DrawContext::Invalidate(InvalidationFlags flags) {
 	if (flags & InvalidationFlags::CACHED_RENDER_STATE) {
 		curPipeline_ = nullptr;
 		pipelineDirty_ = true;
-		for (int i = 0; i < MAX_TEXTURE_SLOTS; i++) {
+		for (int i = 0; i < GX2Pipeline::kMaxGX2TextureSlots; i++) {
 			boundTextures_[i] = nullptr;
 			boundSamplers_[i] = nullptr;
 		}
@@ -1199,23 +1213,23 @@ void GX2DrawContext::BindPipeline(Pipeline *pipeline) {
 
 void GX2DrawContext::ApplyPipelineState() {
 	GX2Pipeline *p = curPipeline_;
-	GX2SetShaderMode(p->mode);
-	GX2SetFetchShader(&p->fetch);
-	GX2SetVertexShader(p->vs);
-	GX2SetPixelShader(p->ps);
+	GX2Q_SetShaderMode(p->mode);
+	GX2Q_SetFetchShader(&p->fetch);
+	GX2Q_SetVertexShader(p->vs);
+	GX2Q_SetPixelShader(p->ps);
 
 	if (p->blend) {
 		const BlendStateDesc &b = p->blend->desc;
-		GX2SetBlendControl(GX2_RENDER_TARGET_0, ToGX2(b.srcCol), ToGX2(b.dstCol), ToGX2(b.eqCol), TRUE, ToGX2(b.srcAlpha), ToGX2(b.dstAlpha), ToGX2(b.eqAlpha));
-		GX2SetColorControl(b.logicEnabled ? ToGX2(b.logicOp) : GX2_LOGIC_OP_COPY, b.enabled ? 1 : 0, FALSE, TRUE);
-		GX2SetTargetChannelMasks((GX2ChannelMask)(b.colorMask & 0xF), (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0,
+		GX2Q_SetBlendControl(GX2_RENDER_TARGET_0, ToGX2(b.srcCol), ToGX2(b.dstCol), ToGX2(b.eqCol), TRUE, ToGX2(b.srcAlpha), ToGX2(b.dstAlpha), ToGX2(b.eqAlpha));
+		GX2Q_SetColorControl(b.logicEnabled ? ToGX2(b.logicOp) : GX2_LOGIC_OP_COPY, b.enabled ? 1 : 0, FALSE, TRUE);
+		GX2Q_SetTargetChannelMasks((GX2ChannelMask)(b.colorMask & 0xF), (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0,
 			(GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0);
 	}
 	if (p->depthStencil) {
 		const DepthStencilStateDesc &d = p->depthStencil->desc;
 		const StencilSetup &s = d.stencil;
 		bool depthTest = d.depthTestEnabled && CurDepth() != nullptr;
-		GX2SetDepthStencilControl(depthTest, depthTest && d.depthWriteEnabled, ToGX2(d.depthCompare),
+		GX2Q_SetDepthStencilControl(depthTest, depthTest && d.depthWriteEnabled, ToGX2(d.depthCompare),
 			d.stencilEnabled && CurDepth() != nullptr, FALSE,
 			ToGX2(s.compareOp), ToGX2(s.passOp), ToGX2(s.depthFailOp), ToGX2(s.failOp),
 			ToGX2(s.compareOp), ToGX2(s.passOp), ToGX2(s.depthFailOp), ToGX2(s.failOp));
@@ -1226,7 +1240,7 @@ void GX2DrawContext::ApplyPipelineState() {
 		bool cullFront = r.cull == CullMode::FRONT || r.cull == CullMode::FRONT_AND_BACK;
 		bool cullBack = r.cull == CullMode::BACK || r.cull == CullMode::FRONT_AND_BACK;
 		// The flipped viewport mirrors the winding.
-		GX2SetCullOnlyControl(r.frontFace == Facing::CW ? GX2_FRONT_FACE_CCW : GX2_FRONT_FACE_CW, cullFront, cullBack);
+		GX2Q_SetCullOnlyControl(r.frontFace == Facing::CW ? GX2_FRONT_FACE_CCW : GX2_FRONT_FACE_CW, cullFront, cullBack);
 	}
 	pipelineDirty_ = false;
 }
@@ -1236,17 +1250,17 @@ void GX2DrawContext::ApplyDrawState() {
 	GX2Pipeline *p = curPipeline_;
 	if (pipelineDirty_)
 		ApplyPipelineState();
-	for (int i = 0; i < (int)MAX_TEXTURE_SLOTS; i++) {
+	for (int i = 0; i < GX2Pipeline::kMaxGX2TextureSlots; i++) {
 		if (boundTextures_[i])
-			GX2SetPixelTexture(boundTextures_[i], p->samplerLocation[i]);
+			GX2Q_SetPixelTexture(boundTextures_[i], p->samplerLocation[i]);
 		if (boundSamplers_[i])
-			GX2SetPixelSampler(boundSamplers_[i], p->samplerLocation[i]);
+			GX2Q_SetPixelSampler(boundSamplers_[i], p->samplerLocation[i]);
 	}
 	if (uniformData_) {
 		if (p->vsUniformLocation >= 0)
-			GX2SetVertexUniformBlock(p->vsUniformLocation, (uint32_t)uniformDataSize_, uniformData_);
+			GX2Q_SetVertexUniformBlock(p->vsUniformLocation, (uint32_t)uniformDataSize_, uniformData_);
 		if (p->psUniformLocation >= 0)
-			GX2SetPixelUniformBlock(p->psUniformLocation, (uint32_t)uniformDataSize_, uniformData_);
+			GX2Q_SetPixelUniformBlock(p->psUniformLocation, (uint32_t)uniformDataSize_, uniformData_);
 	}
 }
 
@@ -1254,17 +1268,17 @@ void GX2DrawContext::Draw(int vertexCount, int offset) {
 	if (!curPipeline_ || !vertexData_)
 		return;
 	ApplyDrawState();
-	GX2SetAttribBuffer(0, (uint32_t)vertexDataSize_, curPipeline_->stride, vertexData_);
-	GX2DrawEx(curPipeline_->prim, vertexCount, offset, 1);
+	GX2Q_SetAttribBuffer(0, (uint32_t)vertexDataSize_, curPipeline_->stride, vertexData_);
+	GX2Q_DrawEx(curPipeline_->prim, vertexCount, offset, 1);
 }
 
 void GX2DrawContext::DrawIndexed(int indexCount, int offset) {
 	if (!curPipeline_ || !vertexData_ || !indexData_)
 		return;
 	ApplyDrawState();
-	GX2SetAttribBuffer(0, (uint32_t)vertexDataSize_, curPipeline_->stride, vertexData_);
+	GX2Q_SetAttribBuffer(0, (uint32_t)vertexDataSize_, curPipeline_->stride, vertexData_);
 	// Indices are native (big-endian) u16s.
-	GX2DrawIndexedEx(curPipeline_->prim, indexCount, GX2_INDEX_TYPE_U16, (const uint16_t *)indexData_ + offset, 0, 1);
+	GX2Q_DrawIndexedEx(curPipeline_->prim, indexCount, GX2_INDEX_TYPE_U16, (const uint16_t *)indexData_ + offset, 0, 1);
 }
 
 void GX2DrawContext::DrawUP(const void *vdata, int vertexCount) {
@@ -1273,10 +1287,10 @@ void GX2DrawContext::DrawUP(const void *vdata, int vertexCount) {
 	size_t size = (size_t)vertexCount * curPipeline_->stride;
 	uint8_t *dst = scratch_[slot_].Alloc(size, GX2_VERTEX_BUFFER_ALIGNMENT);
 	memcpy(dst, vdata, size);
-	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, dst, (uint32_t)size);
+	GX2Q_Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, dst, (uint32_t)size);
 	ApplyDrawState();
-	GX2SetAttribBuffer(0, (uint32_t)size, curPipeline_->stride, dst);
-	GX2DrawEx(curPipeline_->prim, vertexCount, 0, 1);
+	GX2Q_SetAttribBuffer(0, (uint32_t)size, curPipeline_->stride, dst);
+	GX2Q_DrawEx(curPipeline_->prim, vertexCount, 0, 1);
 }
 
 void GX2DrawContext::DrawIndexedUP(const void *vdata, int vertexCount, const void *idata, int indexCount) {
@@ -1285,14 +1299,14 @@ void GX2DrawContext::DrawIndexedUP(const void *vdata, int vertexCount, const voi
 	size_t vsize = (size_t)vertexCount * curPipeline_->stride;
 	uint8_t *v = scratch_[slot_].Alloc(vsize, GX2_VERTEX_BUFFER_ALIGNMENT);
 	memcpy(v, vdata, vsize);
-	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, v, (uint32_t)vsize);
+	GX2Q_Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, v, (uint32_t)vsize);
 	size_t isize = (size_t)indexCount * sizeof(uint16_t);
 	uint8_t *ind = scratch_[slot_].Alloc(isize, 64);
 	memcpy(ind, idata, isize);
-	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, ind, (uint32_t)isize);
+	GX2Q_Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, ind, (uint32_t)isize);
 	ApplyDrawState();
-	GX2SetAttribBuffer(0, (uint32_t)vsize, curPipeline_->stride, v);
-	GX2DrawIndexedEx(curPipeline_->prim, indexCount, GX2_INDEX_TYPE_U16, ind, 0, 1);
+	GX2Q_SetAttribBuffer(0, (uint32_t)vsize, curPipeline_->stride, v);
+	GX2Q_DrawIndexedEx(curPipeline_->prim, indexCount, GX2_INDEX_TYPE_U16, ind, 0, 1);
 }
 
 void GX2DrawContext::DrawIndexedClippedBatchUP(const void *vdata, int vertexCount, const void *idata, int indexCount, Slice<ClippedDraw> draws, const void *ub, size_t ubSize) {
@@ -1304,11 +1318,11 @@ void GX2DrawContext::DrawIndexedClippedBatchUP(const void *vdata, int vertexCoun
 	size_t vsize = (size_t)vertexCount * curPipeline_->stride;
 	uint8_t *v = scratch_[slot_].Alloc(vsize, GX2_VERTEX_BUFFER_ALIGNMENT);
 	memcpy(v, vdata, vsize);
-	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, v, (uint32_t)vsize);
+	GX2Q_Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, v, (uint32_t)vsize);
 	size_t isize = (size_t)indexCount * sizeof(uint16_t);
 	uint16_t *ind = (uint16_t *)scratch_[slot_].Alloc(isize, 64);
 	memcpy(ind, idata, isize);
-	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, ind, (uint32_t)isize);
+	GX2Q_Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, ind, (uint32_t)isize);
 	UpdateDynamicUniformBuffer(ub, ubSize);
 
 	for (size_t i = 0; i < draws.size(); i++) {
@@ -1328,8 +1342,8 @@ void GX2DrawContext::DrawIndexedClippedBatchUP(const void *vdata, int vertexCoun
 		}
 		SetScissorRect(d.clipx, d.clipy, d.clipw, d.cliph);
 		ApplyDrawState();
-		GX2SetAttribBuffer(0, (uint32_t)vsize, curPipeline_->stride, v);
-		GX2DrawIndexedEx(curPipeline_->prim, d.indexCount, GX2_INDEX_TYPE_U16, ind + d.indexOffset, 0, 1);
+		GX2Q_SetAttribBuffer(0, (uint32_t)vsize, curPipeline_->stride, v);
+		GX2Q_DrawIndexedEx(curPipeline_->prim, d.indexCount, GX2_INDEX_TYPE_U16, ind + d.indexOffset, 0, 1);
 	}
 }
 
@@ -1338,13 +1352,13 @@ void GX2DrawContext::Clear(Aspect aspects, uint32_t colorval, float depthVal, in
 	GX2DepthBuffer *depth = CurDepth();
 	if (aspects & Aspect::COLOR_BIT) {
 		uint32_t c = colorval;
-		GX2ClearColor(color, (c & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, ((c >> 16) & 0xFF) / 255.0f, (c >> 24) / 255.0f);
+		GX2Q_ClearColor(color, (c & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, ((c >> 16) & 0xFF) / 255.0f, (c >> 24) / 255.0f);
 	}
 	if (depth && (aspects & (Aspect::DEPTH_BIT | Aspect::STENCIL_BIT))) {
 		uint32_t flags = 0;
 		if (aspects & Aspect::DEPTH_BIT) flags |= GX2_CLEAR_FLAGS_DEPTH;
 		if (aspects & Aspect::STENCIL_BIT) flags |= GX2_CLEAR_FLAGS_STENCIL;
-		GX2ClearDepthStencilEx(depth, depthVal, (uint8_t)stencilVal, (GX2ClearFlags)flags);
+		GX2Q_ClearDepthStencilEx(depth, depthVal, (uint8_t)stencilVal, (GX2ClearFlags)flags);
 	}
 	RestoreState();
 }
@@ -1353,13 +1367,13 @@ void GX2DrawContext::RestoreState() {
 	stateEpoch_++;
 	// GX2's clears and copies leave the GPU state changed. Our context state shadows every
 	// register we set, so setting it again restores all of it.
-	GX2SetContextState(context_);
+	GX2Q_SetContextState(context_);
 	// The target and dynamic state, in case the shadow missed them.
-	GX2SetColorBuffer(CurColor(), GX2_RENDER_TARGET_0);
+	GX2Q_SetColorBuffer(CurColor(), GX2_RENDER_TARGET_0);
 	if (CurDepth())
-		GX2SetDepthBuffer(CurDepth());
+		GX2Q_SetDepthBuffer(CurDepth());
 	ApplyViewport();
-	GX2SetScissor(scissor_[0], scissor_[1], scissor_[2], scissor_[3]);
+	GX2Q_SetScissor(scissor_[0], scissor_[1], scissor_[2], scissor_[3]);
 	pipelineDirty_ = true;
 }
 

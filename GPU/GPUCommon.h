@@ -3,6 +3,14 @@
 #include <vector>
 #include <list>
 
+#if PPSSPP_PLATFORM(WIIU)
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <coreinit/event.h>
+#include <coreinit/thread.h>
+#endif
+
 #include "ppsspp_config.h"
 #include "Common/Common.h"
 #include "Common/Swap.h"
@@ -121,6 +129,25 @@ public:
 	virtual void PreExecuteOp(u32 op, u32 diff) {}
 
 	DLResult ProcessDLQueue();
+
+#if PPSSPP_PLATFORM(WIIU)
+	void KickDLQueue();
+	void WaitForGEIdle();
+	void DrainPendingGeEvents();
+	void BeginAsyncFrame();
+	void RunAsyncGeStep();
+	void EndAsyncFrame();
+	bool HasAsyncWork() const;
+	void SignalGeWake();
+	void SetGeThread(OSThread *t) { geThread_ = t; }
+	void RunOnGeThread(const std::function<void()> &fn);
+	bool IsOffGeThread() const { return geAsyncActive_.load(std::memory_order_acquire) && OSGetCurrentThread() != geThread_; }
+	bool QueueInvalidateIfAsync(u32 addr, int size, GPUInvalidationType type);
+	void DrainPendingInvalidates();
+#else
+	void KickDLQueue() { ProcessDLQueue(); }
+	void DrainPendingGeEvents() {}
+#endif
 
 	u32 UpdateStall(int listid, u32 newstall, bool *runList);
 	u32 EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<PspGeListArgs> args, bool head, bool *runList);
@@ -504,4 +531,37 @@ private:
 	void DoExecuteCall(u32 target);
 	void PopDLQueue();
 	void CompleteFailedList(DisplayList &list);
+	bool TriggerSync(GPUSyncType type, int id, u64 atTicks);
+	bool TriggerInterrupt(int listid, u32 pc, u64 atTicks);
+
+#if PPSSPP_PLATFORM(WIIU)
+	struct PendingGeEvent {
+		bool isInterrupt;
+		GPUSyncType syncType;
+		int id;
+		u32 pc;
+		u64 atTicks;
+	};
+	struct PendingInvalidate {
+		u32 addr;
+		int size;
+		GPUInvalidationType type;
+	};
+	mutable std::recursive_mutex dlMutex_;
+	mutable std::mutex geStateMutex_;
+	std::mutex geEventMutex_;
+	std::mutex geSyncOpMutex_;
+	std::vector<PendingGeEvent> pendingGeEvents_;
+	std::vector<PendingInvalidate> pendingInvalidates_;
+	OSEvent geWakeEvent_{};
+	OSEvent geIdleEvent_{};
+	OSEvent geSyncOpDoneEvent_{};
+	OSThread *geThread_ = nullptr;
+	const std::function<void()> *pendingSyncOp_ = nullptr;
+	std::atomic<bool> geAsyncActive_{false};
+	std::atomic<bool> geBusy_{false};
+	bool geWakePending_ = false;
+	bool geSyncOpPending_ = false;
+	bool geEventsInited_ = false;
+#endif
 };

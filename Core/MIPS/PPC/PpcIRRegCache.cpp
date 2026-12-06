@@ -86,7 +86,7 @@ const int *PpcIRRegCache::GetAllocationOrder(MIPSLoc type, MIPSMap flags, int &c
 		count = ARRAY_SIZE(gprOrder);
 		return gprOrder;
 	} else if (type == MIPSLoc::FREG) {
-		base = NUM_PPC_GPRS + F0;
+		base = F0 - NUM_PPC_GPRS;
 		// F14-F31 are callee-saved; F2-F13 are caller-saved. F0-F1 are scratch.
 		static const int fprOrder[] = {
 			F14, F15, F16, F17, F18, F19, F20, F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31,

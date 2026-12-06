@@ -31,6 +31,13 @@
 #include <climits>
 #include <mutex>
 
+#if PPSSPP_PLATFORM(WIIU)
+#include <coreinit/thread.h>
+#include <coreinit/event.h>
+#include "Common/GPU/GX2/GX2CmdQueue.h"
+#include "GPU/GPUCommon.h"
+#endif
+
 #include "ext/lua/lapi.h"
 
 #include "Common/System/System.h"
@@ -1083,6 +1090,10 @@ void PSP_Shutdown(bool success) {
 
 	CPU_Shutdown(success);
 	GPU_Shutdown();
+#if PPSSPP_PLATFORM(WIIU)
+	extern void WiiU_ShutdownGeWorker();
+	WiiU_ShutdownGeWorker();
+#endif
 	g_paramSFO.Clear();
 	g_paramSFORaw.Clear();
 	System_SetWindowTitle("");
@@ -1111,7 +1122,94 @@ void PSP_RunLoopWhileState() {
 	// TODO: Check for frame timeout?
 }
 
+#if PPSSPP_PLATFORM(WIIU)
+namespace {
+struct WiiUGeWorker {
+	OSThread thread{};
+	alignas(32) uint8_t stack[256 * 1024]{};
+	OSEvent wakeEvent{};
+	OSEvent doneEvent{};
+	std::atomic<bool> inited{false};
+	std::atomic<bool> quit{false};
+	std::atomic<bool> cpuRunning{false};
+	std::atomic<bool> geActive{false};
+
+	static int Entry(int argc, void *argv) {
+		auto *self = static_cast<WiiUGeWorker *>(argv);
+		while (true) {
+			OSWaitEvent(&self->wakeEvent);
+			if (self->quit.load(std::memory_order_acquire))
+				break;
+			if (gpu) {
+				gpu->SetGeThread(OSGetCurrentThread());
+				GX2CmdQueueBegin();
+				while (self->cpuRunning.load(std::memory_order_acquire) || gpu->HasAsyncWork()) {
+					gpu->RunAsyncGeStep();
+				}
+				GX2CmdQueueEnd();
+			}
+			self->geActive.store(false, std::memory_order_release);
+			OSSignalEvent(&self->doneEvent);
+		}
+		return 0;
+	}
+
+	void EnsureInit() {
+		if (!inited.load(std::memory_order_acquire)) {
+			OSInitEvent(&wakeEvent, FALSE, OS_EVENT_MODE_AUTO);
+			OSInitEvent(&doneEvent, FALSE, OS_EVENT_MODE_AUTO);
+			quit.store(false, std::memory_order_relaxed);
+			cpuRunning.store(false, std::memory_order_relaxed);
+			OSCreateThread(&thread, Entry, 0, this, stack + sizeof(stack), sizeof(stack), 16, OS_THREAD_ATTRIB_AFFINITY_CPU2);
+			OSResumeThread(&thread);
+			inited.store(true, std::memory_order_release);
+		}
+	}
+
+	void Shutdown() {
+		if (inited.load(std::memory_order_acquire)) {
+			quit.store(true, std::memory_order_release);
+			OSSignalEvent(&wakeEvent);
+			int ret = 0;
+			OSJoinThread(&thread, &ret);
+			inited.store(false, std::memory_order_release);
+		}
+	}
+};
+WiiUGeWorker s_wiiuGeWorker;
+}  // namespace
+
+void WiiU_ShutdownGeWorker() {
+	s_wiiuGeWorker.Shutdown();
+}
+#endif
+
 void PSP_RunLoopFor(int cycles) {
+#if PPSSPP_PLATFORM(WIIU)
+	if (gpu && !gpu->ShouldSplitOverGe()) {
+		s_wiiuGeWorker.EnsureInit();
+		gpu->SetGeThread(&s_wiiuGeWorker.thread);
+		gpu->BeginAsyncFrame();
+		s_wiiuGeWorker.cpuRunning.store(true, std::memory_order_release);
+		s_wiiuGeWorker.geActive.store(true, std::memory_order_release);
+		OSSignalEvent(&s_wiiuGeWorker.wakeEvent);
+
+		Core_RunLoopUntil(CoreTiming::GetTicks(currentMIPS) + cycles);
+
+		s_wiiuGeWorker.cpuRunning.store(false, std::memory_order_release);
+		gpu->SignalGeWake();
+		while (s_wiiuGeWorker.geActive.load(std::memory_order_acquire)) {
+			if (!GX2CmdQueueDrainReady()) {
+				OSYieldThread();
+			}
+		}
+		OSWaitEvent(&s_wiiuGeWorker.doneEvent);
+		gpu->SetGeThread(OSGetCurrentThread());
+		GX2CmdQueueFlush();
+		gpu->EndAsyncFrame();
+		return;
+	}
+#endif
 	Core_RunLoopUntil(CoreTiming::GetTicks(currentMIPS) + cycles);
 }
 

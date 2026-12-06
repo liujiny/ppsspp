@@ -485,6 +485,12 @@ void GPUCommonHW::UpdateCmdInfo() {
 }
 
 void GPUCommonHW::SetDisplayFramebuffer(u32 framebuf, u32 stride, GEBufferFormat format) {
+#if PPSSPP_PLATFORM(WIIU)
+	if (IsOffGeThread()) {
+		RunOnGeThread([=]() { SetDisplayFramebuffer(framebuf, stride, format); });
+		return;
+	}
+#endif
 	framebufferManager_->SetDisplayFramebuffer(framebuf, stride, format);
 	NotifyDisplay(framebuf, stride, format);
 }
@@ -767,6 +773,17 @@ void GPUCommonHW::CheckDepthUsage(VirtualFramebuffer *vfb) {
 }
 
 void GPUCommonHW::InvalidateCache(u32 addr, int size, GPUInvalidationType type) {
+#if PPSSPP_PLATFORM(WIIU)
+	if (IsOffGeThread()) {
+		if (type == GPU_INVALIDATE_ALL || type == GPU_INVALIDATE_SAFE || size <= 0) {
+			RunOnGeThread([=]() { InvalidateCache(addr, size, type); });
+			return;
+		}
+		if (QueueInvalidateIfAsync(addr, size, type)) {
+			return;
+		}
+	}
+#endif
 	if (size > 0)
 		textureCache_->Invalidate(addr, size, type);
 	else
@@ -782,6 +799,13 @@ void GPUCommonHW::InvalidateCache(u32 addr, int size, GPUInvalidationType type) 
 }
 
 bool GPUCommonHW::FramebufferDirty() {
+#if PPSSPP_PLATFORM(WIIU)
+	if (IsOffGeThread()) {
+		bool ret = true;
+		RunOnGeThread([&]() { ret = FramebufferDirty(); });
+		return ret;
+	}
+#endif
 	if (!framebufferManager_)
 		return true;
 	VirtualFramebuffer *vfb = framebufferManager_->GetDisplayVFB();
@@ -794,6 +818,13 @@ bool GPUCommonHW::FramebufferDirty() {
 }
 
 bool GPUCommonHW::FramebufferReallyDirty() {
+#if PPSSPP_PLATFORM(WIIU)
+	if (IsOffGeThread()) {
+		bool ret = true;
+		RunOnGeThread([&]() { ret = FramebufferReallyDirty(); });
+		return ret;
+	}
+#endif
 	if (!framebufferManager_)
 		return true;
 	VirtualFramebuffer *vfb = framebufferManager_->GetDisplayVFB();
@@ -885,7 +916,9 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	// when it's time to draw. As most PSP games set state redundantly ALL THE TIME, this is a huge optimization.
 
 	FlushImm();
-	UpdateMatrixProducts();
+	if (!gstate.isModeThrough() && gstate_c.IsDirty(DIRTY_WORLDMATRIX | DIRTY_VIEWMATRIX | DIRTY_PROJMATRIX)) {
+		UpdateMatrixProducts();
+	}
 
 	// Upper bits are ignored.
 	const GEPrimitiveType prim = static_cast<GEPrimitiveType>((op >> 16) & 7);
@@ -938,8 +971,14 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	}
 
 	// This also makes skipping drawing very effective.
-	bool changed;
-	VirtualFramebuffer *const vfb = framebufferManager_->SetRenderFrameBuffer(gstate_c.IsDirty(DIRTY_FRAMEBUF), gstate_c.skipDrawReason, &changed);
+	bool changed = false;
+	VirtualFramebuffer *vfb = nullptr;
+	if (!gstate_c.IsDirty(DIRTY_FRAMEBUF) && !gstate_c.skipDrawReason && cachedRenderVfb_) {
+		vfb = cachedRenderVfb_;
+	} else {
+		vfb = framebufferManager_->SetRenderFrameBuffer(gstate_c.IsDirty(DIRTY_FRAMEBUF), gstate_c.skipDrawReason, &changed);
+		cachedRenderVfb_ = vfb;
+	}
 	if (blueToAlpha) {
 		vfb->usageFlags |= FB_USAGE_BLUE_TO_ALPHA;
 	}
@@ -988,7 +1027,7 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	int cullMode = gstate.getCullMode();
 
 	uint32_t vertTypeID = GetVertTypeID(vertexType, gstate.getUVGenMode());
-	VertexDecoder *decoder = drawEngineCommon_->GetVertexDecoder(vertTypeID);
+	VertexDecoder *decoder = (vertTypeID == lastVertTypeID_ && lastDecoder_) ? lastDecoder_ : (lastVertTypeID_ = vertTypeID, lastDecoder_ = drawEngineCommon_->GetVertexDecoder(vertTypeID));
 
 	// Nothing is mapped past the end of RAM or VRAM, so a draw running off the end would fault on the first read.
 	if (!IsValidDrawRange(gstate_c.vertexAddr, gstate_c.indexAddr, count, vertexType, decoder->VertexSize())) {
@@ -1093,7 +1132,7 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 		if (!drawEngineCommon_->SubmitPrim(verts, inds, prim, count, decoder, vertTypeID, true, &bytesRead, flags)) {
 			canExtend = false;
 		}
-		// onePassed = true;
+		onePassed = true;
 	} else {
 		// Still need to advance bytesRead.
 		drawEngineCommon_->SkipPrim(prim, count, decoder, &bytesRead);
@@ -1191,7 +1230,7 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 					canExtend = false;
 				}
 				// As soon as one passes, assume we don't need to check the rest of this batch.
-				// onePassed = true;
+				onePassed = true;
 			} else {
 				// Still need to advance bytesRead.
 				drawEngineCommon_->SkipPrim(newPrim, count, decoder, &bytesRead);

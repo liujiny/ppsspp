@@ -263,12 +263,32 @@ public:
 	template <class F>
 	void ForEachOverlapping(u32 searchStart, u32 start, u32 end, F func) const;
 
+	inline TexCacheEntry *FindFast(u64 key) const {
+		const FastSlot &s = fastCache_[FastSlotIdx(key)];
+		if (s.entry && s.key == key)
+			return s.entry;
+		return nullptr;
+	}
+	inline void CacheFast(u64 key, TexCacheEntry *entry) const {
+		FastSlot &s = fastCache_[FastSlotIdx(key)];
+		s.key = key;
+		s.entry = entry;
+	}
+
 private:
 	struct Range {
 		u32 start;
 		u32 end;
 		TexCacheEntry *entry;
 	};
+	struct FastSlot {
+		u64 key = 0;
+		TexCacheEntry *entry = nullptr;
+	};
+	static constexpr size_t FAST_CACHE_SIZE = 256;
+	static inline size_t FastSlotIdx(u64 key) {
+		return (size_t)((key ^ (key >> 23) ^ (key >> 41)) & (FAST_CACHE_SIZE - 1));
+	}
 	// Ranges longer than this go in bigRanges_, so a few large ones don't widen every search.
 	static constexpr u32 BIG_RANGE = 0x10000;
 
@@ -276,6 +296,7 @@ private:
 	void RemoveRange(TexCacheEntry *entry);
 
 	TexCache map_;
+	mutable FastSlot fastCache_[FAST_CACHE_SIZE]{};
 	std::vector<Range> ranges_;
 	std::vector<Range> bigRanges_;
 };
@@ -565,6 +586,8 @@ protected:
 	u32 *clutBuf_ = nullptr;
 
 	u32 clutLastFormat_ = 0xFFFFFFFF;
+	u32 lastClutLoadAddr_ = 0xFFFFFFFF;
+	u32 lastClutLoadBytes_ = 0;
 	u32 clutTotalBytes_ = 0;
 	u32 clutMaxBytes_ = 0;
 	u32 clutRenderAddress_ = 0xFFFFFFFF;

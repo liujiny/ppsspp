@@ -97,7 +97,13 @@ private:
 	void *lastNativeFS_ = nullptr;
 	GX2FetchShader *lastNativeFetch_ = nullptr;
 	const GX2Texture *lastNativeTex_[3]{};
+	const void *lastNativeTexImg_[3]{};
+	int lastNativeTexLoc_[3]{ -1, -1, -1 };
 	const GX2Sampler *lastNativeSampler_[3]{};
+	int lastNativeSamplerLoc_[3]{ -1, -1, -1 };
+	GX2VertexShaderObj *lastFetchVS_ = nullptr;
+	uint32_t lastFetchFmtID_ = 0xFFFFFFFEU;
+	GX2FetchShader *lastFetchShader_ = nullptr;
 
 	// Diagnostics, logged every few seconds.
 	int diagFrames_ = 0;

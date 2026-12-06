@@ -4,6 +4,8 @@
 #pragma once
 
 #include <map>
+#include <unordered_map>
+#include <vector>
 
 #include "GPU/GPU.h"
 #include "GPU/Common/TextureCacheCommon.h"
@@ -23,6 +25,9 @@ public:
 
 	void DeviceLost() override;
 	void DeviceRestore(Draw::DrawContext *draw) override;
+	static void UnswizzleBand(u32 *dest, u32 destPitch, const u8 *texptr, u32 bufw) {
+		UnswizzleFromMem(dest, destPitch, texptr, bufw, 8, 0);
+	}
 
 protected:
 	void BindTexture(TexCacheEntry *entry) override;
@@ -35,8 +40,24 @@ protected:
 private:
 	void BuildTexture(TexCacheEntry *const entry) override;
 	void DestroySamplers();
+	void DestroyDynamicTextures();
+
+	struct DynamicTexSlot {
+		Draw::Texture *tex[2]{};
+		int curIdx = 0;
+		int w = 0, h = 0, bufw = 0;
+		bool swizzled = false;
+		int lastUpdatedFlip = -1;
+		std::vector<u8> srcSnap;
+		std::vector<u8> dirtyBands[2];
+		std::vector<u8> unswizzleTmp;
+	};
+	std::unordered_map<u32, DynamicTexSlot> dynamicTexCache_;
 
 	std::map<SamplerCacheKey, Draw::SamplerState *> samplerCache_;
+	bool lastSamplerKeyValid_ = false;
+	SamplerCacheKey lastSamplerKey_{};
+	Draw::SamplerState *lastSamplerState_ = nullptr;
 	Draw::SamplerState *samplerPointClamp_ = nullptr;
 	Draw::SamplerState *samplerLinearClamp_ = nullptr;
 };

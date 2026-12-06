@@ -82,7 +82,8 @@ public:
 	// Updates the CPU copies of the uniform blocks.
 	void UpdateUniforms(bool useBufferedRendering, bool pixelMapped);
 	// Uploads them (little-endian, as GX2 wants) when changed and points the shaders at them.
-	void BindUniforms(GX2NativeContext *native, GX2VertexShaderObj *vs, GX2FragmentShaderObj *fs);
+	void BindUniforms(GX2NativeContext *native, GX2VertexShaderObj *vs, GX2FragmentShaderObj *fs, bool force = false);
+	uint32_t DebugDepalBits() const { return ub_base.depal_mask_shift_off_fmt; }
 
 private:
 	void Clear();
@@ -101,6 +102,11 @@ private:
 	int gpuFrame_ = -1;
 	bool baseChanged_ = true;
 	bool lightsChanged_ = true;
+	GX2VertexShaderObj *lastBoundVS_ = nullptr;
+	GX2FragmentShaderObj *lastBoundFS_ = nullptr;
+	void *lastBoundVSBase_ = nullptr;
+	void *lastBoundVSLights_ = nullptr;
+	void *lastBoundFSBase_ = nullptr;
 
 	GX2FragmentShaderObj *lastFShader_ = nullptr;
 	GX2VertexShaderObj *lastVShader_ = nullptr;

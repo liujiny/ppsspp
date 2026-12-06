@@ -3,12 +3,14 @@
 
 #include <cstring>
 
+#include <coreinit/cache.h>
 #include <gx2/mem.h>
 #include <gx2/enum.h>
 #include <cafeglsl/CafeGLSLCompiler.h>
 
 #include "Common/GPU/thin3d.h"
 #include "Common/GPU/GX2/GX2Native.h"
+#include "Common/GPU/GX2/GX2CmdQueue.h"
 #include "Common/Log.h"
 #include "GPU/GPUState.h"
 #include "GPU/Common/VertexShaderGenerator.h"
@@ -36,7 +38,7 @@ GX2VertexShaderObj::GX2VertexShaderObj(VShaderID id, const char *code, bool useH
 		ERROR_LOG(Log::G3D, "GX2: vertex shader %s failed to compile:\n%s\n%s", id.Description().c_str(), log, src.c_str());
 		return;
 	}
-	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, vs->program, vs->size);
+	GX2Q_Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, vs->program, vs->size);
 	shader = vs;
 	baseLocation = FindUniformBlock(vs->uniformBlocks, vs->uniformBlockCount, "baseVars");
 	lightLocation = FindUniformBlock(vs->uniformBlocks, vs->uniformBlockCount, "lightVars");
@@ -94,7 +96,7 @@ GX2FragmentShaderObj::GX2FragmentShaderObj(FShaderID id, const char *code) : id_
 		return;
 	}
 	GX2FixPixelShaderZOrder(ps);
-	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, ps->program, ps->size);
+	GX2Q_Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, ps->program, ps->size);
 	shader = ps;
 	baseLocation = FindUniformBlock(ps->uniformBlocks, ps->uniformBlockCount, "baseUBO");
 	static const char *const samplerNames[3] = { "tex", "fbotex", "pal" };
@@ -174,20 +176,40 @@ void ShaderManagerGX2::UpdateUniforms(bool useBufferedRendering, bool pixelMappe
 // GX2 reads uniform blocks little-endian: every 32-bit word swapped (all fields are 32-bit).
 static void *UploadBlock(GX2NativeContext *native, const void *data, size_t size) {
 	uint32_t *dst = (uint32_t *)native->AllocScratch(size, GX2_UNIFORM_BLOCK_ALIGNMENT);
+	if (size >= 64) {
+		DCZeroRange(dst, (uint32_t)(size & ~31));
+	}
 	const uint32_t *src = (const uint32_t *)data;
-	for (size_t i = 0; i < size / 4; i++)
+	size_t n = size >> 2;
+	size_t i = 0;
+	for (; i + 4 <= n; i += 4) {
+		uint32_t v0 = src[i + 0];
+		uint32_t v1 = src[i + 1];
+		uint32_t v2 = src[i + 2];
+		uint32_t v3 = src[i + 3];
+		__asm__ volatile(
+			"stwbrx %0, %4, %5\n"
+			"stwbrx %1, %4, %6\n"
+			"stwbrx %2, %4, %7\n"
+			"stwbrx %3, %4, %8\n"
+			:
+			: "r"(v0), "r"(v1), "r"(v2), "r"(v3), "b"(dst + i), "r"(0), "r"(4), "r"(8), "r"(12)
+			: "memory");
+	}
+	for (; i < n; i++)
 		dst[i] = __builtin_bswap32(src[i]);
-	GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_CPU | GX2_INVALIDATE_MODE_UNIFORM_BLOCK), dst, (uint32_t)size);
+	DCStoreRangeNoSync(dst, (uint32_t)size);
 	return dst;
 }
 
-void ShaderManagerGX2::BindUniforms(GX2NativeContext *native, GX2VertexShaderObj *vs, GX2FragmentShaderObj *fs) {
+void ShaderManagerGX2::BindUniforms(GX2NativeContext *native, GX2VertexShaderObj *vs, GX2FragmentShaderObj *fs, bool force) {
 	const int gen = (int)native->ScratchGeneration();
 	if (gen != gpuFrame_) {
 		// The scratch memory started over.
 		gpuFrame_ = gen;
 		baseChanged_ = true;
 		lightsChanged_ = true;
+		force = true;
 	}
 	if (baseChanged_) {
 		gpuBase_ = UploadBlock(native, &ub_base, sizeof(ub_base));
@@ -197,12 +219,20 @@ void ShaderManagerGX2::BindUniforms(GX2NativeContext *native, GX2VertexShaderObj
 		gpuLights_ = UploadBlock(native, &ub_lights, sizeof(ub_lights));
 		lightsChanged_ = false;
 	}
-	if (vs->baseLocation >= 0)
-		GX2SetVertexUniformBlock(vs->baseLocation, sizeof(ub_base), gpuBase_);
-	if (vs->lightLocation >= 0)
-		GX2SetVertexUniformBlock(vs->lightLocation, sizeof(ub_lights), gpuLights_);
-	if (fs->baseLocation >= 0)
-		GX2SetPixelUniformBlock(fs->baseLocation, sizeof(ub_base), gpuBase_);
+	if (vs->baseLocation >= 0 && (force || vs != lastBoundVS_ || gpuBase_ != lastBoundVSBase_)) {
+		GX2Q_SetVertexUniformBlock(vs->baseLocation, sizeof(ub_base), gpuBase_);
+		lastBoundVSBase_ = gpuBase_;
+	}
+	if (vs->lightLocation >= 0 && (force || vs != lastBoundVS_ || gpuLights_ != lastBoundVSLights_)) {
+		GX2Q_SetVertexUniformBlock(vs->lightLocation, sizeof(ub_lights), gpuLights_);
+		lastBoundVSLights_ = gpuLights_;
+	}
+	if (fs->baseLocation >= 0 && (force || fs != lastBoundFS_ || gpuBase_ != lastBoundFSBase_)) {
+		GX2Q_SetPixelUniformBlock(fs->baseLocation, sizeof(ub_base), gpuBase_);
+		lastBoundFSBase_ = gpuBase_;
+	}
+	lastBoundVS_ = vs;
+	lastBoundFS_ = fs;
 }
 
 void ShaderManagerGX2::GetShaders(int prim, u32 vertexType, GX2VertexShaderObj **vshader, GX2FragmentShaderObj **fshader, const ComputedPipelineState &pipelineState, bool useHWTransform, ClipInfoFlags clipInfoFlags) {

@@ -737,8 +737,31 @@ bool MediaEngine::stepVideo(int videoPixelMode, bool skipFrame) {
 					// Update the linesize for the new format too.  We started with the largest size, so it should fit.
 					m_pFrameRGB->linesize[0] = getPixelFormatBytes(videoPixelMode) * m_desWidth;
 
-					sws_scale(m_sws_ctx, m_pFrame->data, m_pFrame->linesize, 0,
+					int swsRet = sws_scale(m_sws_ctx, m_pFrame->data, m_pFrame->linesize, 0,
 						m_pCodecCtx->height, m_pFrameRGB->data, m_pFrameRGB->linesize);
+					static int meDiagCount = 0;
+					if ((meDiagCount++ % 30) == 0 && meDiagCount < 300) {
+						const u8 *yPlane = m_pFrame->data[0];
+						const u8 *rgb = m_pFrameRGB->data[0];
+						const int bpp = getPixelFormatBytes(videoPixelMode);
+						u8 yMin = 255, yMax = 0;
+						u32 rgbNz = 0;
+						for (int i = 0; i < m_desWidth * m_desHeight; i += 16) {
+							if (yPlane) {
+								yMin = std::min(yMin, yPlane[i]);
+								yMax = std::max(yMax, yPlane[i]);
+							}
+							if (rgb) {
+								u8 acc = 0;
+								for (int b = 0; b < bpp; ++b) acc |= rgb[i * bpp + b];
+								if (acc) rgbNz++;
+							}
+						}
+						NOTICE_LOG(Log::ME, "stepVideo #%d: mode=%d pixfmt=%d dim=%dx%d swsRet=%d yLine=%d rgbLine=%d Y=[%u..%u] rgbNz=%u",
+							meDiagCount, videoPixelMode, (int)m_pCodecCtx->pix_fmt,
+							m_desWidth, m_desHeight, swsRet,
+							m_pFrame->linesize[0], m_pFrameRGB->linesize[0], yMin, yMax, rgbNz);
+					}
 				}
 
 #if LIBAVUTIL_VERSION_MAJOR >= 59
@@ -1056,6 +1079,21 @@ int MediaEngine::writeVideoImageWithRange(u32 bufferPtr, int frameWidth, int vid
 
 		DoSwizzleTex16((const u32 *)swizzleBuf, buffer, bxc, byc, videoLineSize);
 		delete [] swizzleBuf;
+	}
+	static int meRangeDiagCount = 0;
+	if ((meRangeDiagCount++ % 30) == 0 && meRangeDiagCount < 300) {
+		u32 outNz = 0;
+		const int bpp = getPixelFormatBytes(videoPixelMode);
+		for (int y = 0; y < height; y += 8) {
+			const u8 *row = buffer + y * videoLineSize;
+			for (int x = 0; x < width; x += 8) {
+				u8 acc = 0;
+				for (int b = 0; b < bpp; ++b) acc |= row[x * bpp + b];
+				if (acc) outNz++;
+			}
+		}
+		NOTICE_LOG(Log::ME, "writeVideoImageWithRange #%d: ptr=%08x fw=%d mode=%d rect=(%d,%d,%d,%d) swiz=%d sz=%d outNz=%u",
+			meRangeDiagCount, bufferPtr, frameWidth, videoPixelMode, xpos, ypos, width, height, (int)swizzle, videoImageSize, outNz);
 	}
 	NotifyMemInfo(MemBlockFlags::WRITE, bufferPtr, videoImageSize, "VideoDecodeRange");
 

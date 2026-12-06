@@ -16,6 +16,9 @@
 #include "GPU/GeDisasm.h"
 #include "GPU/GPU.h"
 #include "GPU/GPUCommon.h"
+#if PPSSPP_PLATFORM(WIIU)
+#include "Common/GPU/GX2/GX2CmdQueue.h"
+#endif
 #include "GPU/GPUState.h"
 #include "Core/Config.h"
 #include "Core/Core.h"
@@ -65,7 +68,184 @@ GPUCommon::GPUCommon(GraphicsContext *gfxCtx, Draw::DrawContext *draw) :
 
 	PPGeSetDrawContext(draw);
 	ResetMatrices();
+
+#if PPSSPP_PLATFORM(WIIU)
+	OSInitEvent(&geWakeEvent_, FALSE, OS_EVENT_MODE_AUTO);
+	OSInitEvent(&geIdleEvent_, TRUE, OS_EVENT_MODE_MANUAL);
+	OSInitEvent(&geSyncOpDoneEvent_, FALSE, OS_EVENT_MODE_AUTO);
+	geThread_ = OSGetCurrentThread();
+	geEventsInited_ = true;
+#endif
 }
+
+bool GPUCommon::TriggerSync(GPUSyncType type, int id, u64 atTicks) {
+#if PPSSPP_PLATFORM(WIIU)
+	if (geAsyncActive_.load(std::memory_order_relaxed)) {
+		std::lock_guard<std::mutex> lock(geEventMutex_);
+		pendingGeEvents_.push_back({false, type, id, 0, atTicks});
+		return true;
+	}
+#endif
+	return __GeTriggerSync(type, id, atTicks);
+}
+
+bool GPUCommon::TriggerInterrupt(int listid, u32 pc, u64 atTicks) {
+#if PPSSPP_PLATFORM(WIIU)
+	if (geAsyncActive_.load(std::memory_order_relaxed)) {
+		std::lock_guard<std::mutex> lock(geEventMutex_);
+		pendingGeEvents_.push_back({true, GPU_SYNC_DRAW, listid, pc, atTicks});
+		return true;
+	}
+#endif
+	return __GeTriggerInterrupt(listid, pc, atTicks);
+}
+
+#if PPSSPP_PLATFORM(WIIU)
+void GPUCommon::DrainPendingGeEvents() {
+	std::vector<PendingGeEvent> events;
+	{
+		std::lock_guard<std::mutex> lock(geEventMutex_);
+		if (pendingGeEvents_.empty())
+			return;
+		events.swap(pendingGeEvents_);
+	}
+	for (const auto &ev : events) {
+		if (ev.isInterrupt) {
+			__GeTriggerInterrupt(ev.id, ev.pc, ev.atTicks);
+		} else {
+			__GeTriggerSync(ev.syncType, ev.id, ev.atTicks);
+		}
+	}
+}
+
+void GPUCommon::KickDLQueue() {
+	if (!geAsyncActive_.load(std::memory_order_acquire)) {
+		ProcessDLQueue();
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> lock(geStateMutex_);
+		geWakePending_ = true;
+		geBusy_.store(true, std::memory_order_release);
+		OSResetEvent(&geIdleEvent_);
+	}
+	OSSignalEvent(&geWakeEvent_);
+}
+
+void GPUCommon::WaitForGEIdle() {
+	while (geBusy_.load(std::memory_order_acquire)) {
+		if (!GX2CmdQueueDrainReady()) {
+			OSYieldThread();
+		}
+	}
+	GX2CmdQueueDrainReady();
+	DrainPendingGeEvents();
+}
+
+void GPUCommon::BeginAsyncFrame() {
+	std::lock_guard<std::mutex> lock(geStateMutex_);
+	geWakePending_ = false;
+	geSyncOpPending_ = false;
+	geBusy_.store(false, std::memory_order_release);
+	OSResetEvent(&geWakeEvent_);
+	OSResetEvent(&geSyncOpDoneEvent_);
+	OSSignalEvent(&geIdleEvent_);
+	geAsyncActive_.store(true, std::memory_order_release);
+}
+
+void GPUCommon::RunAsyncGeStep() {
+	OSWaitEvent(&geWakeEvent_);
+	bool doSyncOp = false;
+	bool doDL = false;
+	{
+		std::lock_guard<std::mutex> lock(geStateMutex_);
+		doSyncOp = geSyncOpPending_;
+		geSyncOpPending_ = false;
+		doDL = geWakePending_;
+		geWakePending_ = false;
+	}
+	if (!doSyncOp && !doDL)
+		return;
+
+	if (doDL) {
+		DrainPendingInvalidates();
+		ProcessDLQueue();
+		GX2CmdQueuePublishBatch();
+	}
+	if (doSyncOp) {
+		const std::function<void()> *op = pendingSyncOp_;
+		pendingSyncOp_ = nullptr;
+		if (op && *op) {
+			(*op)();
+		}
+		OSSignalEvent(&geSyncOpDoneEvent_);
+	}
+	{
+		std::lock_guard<std::mutex> lock(geStateMutex_);
+		if (!geWakePending_ && !geSyncOpPending_) {
+			geBusy_.store(false, std::memory_order_release);
+			OSSignalEvent(&geIdleEvent_);
+		} else {
+			OSSignalEvent(&geWakeEvent_);
+		}
+	}
+}
+
+void GPUCommon::EndAsyncFrame() {
+	geAsyncActive_.store(false, std::memory_order_release);
+	DrainPendingInvalidates();
+	DrainPendingGeEvents();
+}
+
+bool GPUCommon::HasAsyncWork() const {
+	std::lock_guard<std::mutex> lock(geStateMutex_);
+	return geWakePending_ || geSyncOpPending_ || geBusy_.load(std::memory_order_acquire);
+}
+
+void GPUCommon::SignalGeWake() {
+	OSSignalEvent(&geWakeEvent_);
+}
+
+void GPUCommon::RunOnGeThread(const std::function<void()> &fn) {
+	if (!geAsyncActive_.load(std::memory_order_acquire) || OSGetCurrentThread() == geThread_) {
+		fn();
+		return;
+	}
+	std::lock_guard<std::mutex> opLock(geSyncOpMutex_);
+	pendingSyncOp_ = &fn;
+	OSResetEvent(&geSyncOpDoneEvent_);
+	{
+		std::lock_guard<std::mutex> lock(geStateMutex_);
+		geSyncOpPending_ = true;
+		geBusy_.store(true, std::memory_order_release);
+		OSResetEvent(&geIdleEvent_);
+	}
+	OSSignalEvent(&geWakeEvent_);
+	OSWaitEvent(&geSyncOpDoneEvent_);
+}
+
+bool GPUCommon::QueueInvalidateIfAsync(u32 addr, int size, GPUInvalidationType type) {
+	if (!geAsyncActive_.load(std::memory_order_acquire) || OSGetCurrentThread() == geThread_) {
+		return false;
+	}
+	std::lock_guard<std::mutex> lock(geEventMutex_);
+	pendingInvalidates_.push_back({addr, size, type});
+	return true;
+}
+
+void GPUCommon::DrainPendingInvalidates() {
+	std::vector<PendingInvalidate> invs;
+	{
+		std::lock_guard<std::mutex> lock(geEventMutex_);
+		if (pendingInvalidates_.empty())
+			return;
+		invs.swap(pendingInvalidates_);
+	}
+	for (const auto &inv : invs) {
+		InvalidateCache(inv.addr, inv.size, inv.type);
+	}
+}
+#endif
 
 void GPUCommon::BeginHostFrame(const DisplayLayoutConfig &config) {
 	ReapplyGfxState();
@@ -375,6 +555,16 @@ u32 GPUCommon::DrawSync(int mode) {
 	if (mode < 0 || mode > 1)
 		return SCE_KERNEL_ERROR_INVALID_MODE;
 
+#if PPSSPP_PLATFORM(WIIU)
+	if (geAsyncActive_.load(std::memory_order_acquire)) {
+		if (mode == 0)
+			WaitForGEIdle();
+		else
+			DrainPendingGeEvents();
+	}
+	std::lock_guard<std::recursive_mutex> dlLock(dlMutex_);
+#endif
+
 	if (mode == 0) {
 		if (!__KernelIsDispatchEnabled()) {
 			return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
@@ -422,6 +612,16 @@ int GPUCommon::ListSync(int listid, int mode) {
 
 	if (mode < 0 || mode > 1)
 		return SCE_KERNEL_ERROR_INVALID_MODE;
+
+#if PPSSPP_PLATFORM(WIIU)
+	if (geAsyncActive_.load(std::memory_order_acquire)) {
+		if (mode == 0)
+			WaitForGEIdle();
+		else
+			DrainPendingGeEvents();
+	}
+	std::lock_guard<std::recursive_mutex> dlLock(dlMutex_);
+#endif
 
 	DisplayList& dl = dls[listid];
 	if (mode == 1) {
@@ -563,6 +763,9 @@ u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<Ps
 	u32 stackAddr = args.IsValid() && args->size >= 16 ? (u32)args->stackAddr : 0;
 	// The firmware walks the queue looking for the same list or the same stack, but only minds for newer SDKs.
 	// See docs/sceGe.md.
+#if PPSSPP_PLATFORM(WIIU)
+	std::lock_guard<std::recursive_mutex> dlLock(dlMutex_);
+#endif
 	if (sceKernelGetCompiledSdkVersion() > 0x01FFFFFF) {
 		for (int i : dlQueue) {
 			const DisplayList &other = dls[i];
@@ -669,6 +872,9 @@ u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<Ps
 }
 
 u32 GPUCommon::DequeueList(int listid) {
+#if PPSSPP_PLATFORM(WIIU)
+	std::lock_guard<std::recursive_mutex> dlLock(dlMutex_);
+#endif
 	if (listid < 0 || listid >= DisplayListMaxCount || dls[listid].state == PSP_GE_DL_STATE_NONE)
 		return SCE_KERNEL_ERROR_INVALID_ID;
 
@@ -694,6 +900,9 @@ u32 GPUCommon::DequeueList(int listid) {
 
 u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 	*runList = false;
+#if PPSSPP_PLATFORM(WIIU)
+	std::lock_guard<std::recursive_mutex> dlLock(dlMutex_);
+#endif
 	if (listid < 0 || listid >= DisplayListMaxCount || dls[listid].state == PSP_GE_DL_STATE_NONE)
 		return SCE_KERNEL_ERROR_INVALID_ID;
 	auto &dl = dls[listid];
@@ -701,7 +910,11 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 		return SCE_KERNEL_ERROR_ALREADY;
 
 	// The GE fetches whole words, and an unaligned stall would never equal the PC.
+#if PPSSPP_PLATFORM(WIIU)
+	__atomic_store_n(&dl.stall, newstall & 0x0FFFFFFC, __ATOMIC_RELEASE);
+#else
 	dl.stall = newstall & 0x0FFFFFFC;
+#endif
 
 	gpuStats.perFrame.numUpdateStall++;
 
@@ -711,6 +924,9 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 
 u32 GPUCommon::Continue(bool *runList) {
 	*runList = false;
+#if PPSSPP_PLATFORM(WIIU)
+	std::lock_guard<std::recursive_mutex> dlLock(dlMutex_);
+#endif
 	if (!currentList)
 		return 0;
 
@@ -755,6 +971,12 @@ u32 GPUCommon::Continue(bool *runList) {
 u32 GPUCommon::Break(int mode) {
 	if (mode < 0 || mode > 1)
 		return SCE_KERNEL_ERROR_INVALID_MODE;
+
+#if PPSSPP_PLATFORM(WIIU)
+	if (geAsyncActive_.load(std::memory_order_acquire))
+		WaitForGEIdle();
+	std::lock_guard<std::recursive_mutex> dlLock(dlMutex_);
+#endif
 
 	if (!currentList)
 		return SCE_KERNEL_ERROR_ALREADY;
@@ -820,6 +1042,12 @@ u32 GPUCommon::Break(int mode) {
 }
 
 void GPUCommon::PSPFrame() {
+#if PPSSPP_PLATFORM(WIIU)
+	if (geAsyncActive_.load(std::memory_order_acquire) && OSGetCurrentThread() != geThread_) {
+		RunOnGeThread([this]() { PSPFrame(); });
+		return;
+	}
+#endif
 	immCount_ = 0;
 	DecimateVideos();
 	if (dumpNextFrame_) {
@@ -888,12 +1116,22 @@ void GPUCommon::UpdatePC(u32 currentPC, u32 newPC) {
 
 	// Exit the runloop and recalculate things.  This happens a lot in some games.
 	if (currentList)
+#if PPSSPP_PLATFORM(WIIU)
+		downcount = ListDowncount(newPC, __atomic_load_n(&currentList->stall, __ATOMIC_ACQUIRE));
+#else
 		downcount = ListDowncount(newPC, currentList->stall);
+#endif
 	else
 		downcount = 0;
 }
 
 void GPUCommon::ReapplyGfxState() {
+#if PPSSPP_PLATFORM(WIIU)
+	if (IsOffGeThread()) {
+		RunOnGeThread([this]() { ReapplyGfxState(); });
+		return;
+	}
+#endif
 	// The commands are embedded in the command memory so we can just reexecute the words. Convenient.
 	// To be safe we pass 0xFFFFFFFF as the diff.
 
@@ -964,6 +1202,10 @@ DLResult GPUCommon::ProcessDLQueue() {
 
 	TimeCollector collectStat(&gpuStats.perFrame.msProcessingDisplayLists, g_coreCollectDebugStats);
 
+#if PPSSPP_PLATFORM(WIIU)
+	std::unique_lock<std::recursive_mutex> dlLock(dlMutex_);
+#endif
+
 	auto GetNextListIndex = [&]() -> int {
 		if (dlQueue.empty())
 			return -1;
@@ -1014,11 +1256,16 @@ DLResult GPUCommon::ProcessDLQueue() {
 
 			cycleLastPC = list.pc;
 			cyclesExecuted += 60;
-			downcount = ListDowncount(list.pc, list.stall);
+#if PPSSPP_PLATFORM(WIIU)
+			u32 listStall = __atomic_load_n(&list.stall, __ATOMIC_ACQUIRE);
+#else
+			u32 listStall = list.stall;
+#endif
+			downcount = ListDowncount(list.pc, listStall);
 			list.state = PSP_GE_DL_STATE_RUNNING;
 			list.interrupted = false;
 
-			gpuState = list.pc == list.stall ? GPUSTATE_STALL : GPUSTATE_RUNNING;
+			gpuState = list.pc == listStall ? GPUSTATE_STALL : GPUSTATE_RUNNING;
 
 			// To enable breakpoints, we don't do fast matrix loads while debugger active.
 			debugRecording_ = recorder_.IsActive();
@@ -1027,8 +1274,13 @@ DLResult GPUCommon::ProcessDLQueue() {
 			resumingFromDebugBreak_ = false;
 			// The bottom part of the gpuState loop below, that wasn't executed
 			// when we bailed.
-			downcount = ListDowncount(list.pc, list.stall);
-			if (gpuState == GPUSTATE_STALL && list.pc != list.stall) {
+#if PPSSPP_PLATFORM(WIIU)
+			u32 listStall = __atomic_load_n(&list.stall, __ATOMIC_ACQUIRE);
+#else
+			u32 listStall = list.stall;
+#endif
+			downcount = ListDowncount(list.pc, listStall);
+			if (gpuState == GPUSTATE_STALL && list.pc != listStall) {
 				// Unstalled (Can this happen?)
 				gpuState = GPUSTATE_RUNNING;
 			}
@@ -1038,7 +1290,12 @@ DLResult GPUCommon::ProcessDLQueue() {
 		const bool useFastRunLoop = useFastRunLoop_;
 
 		while (gpuState == GPUSTATE_RUNNING) {
-			if (list.pc == list.stall) {
+#if PPSSPP_PLATFORM(WIIU)
+			u32 listStall = __atomic_load_n(&list.stall, __ATOMIC_ACQUIRE);
+#else
+			u32 listStall = list.stall;
+#endif
+			if (list.pc == listStall) {
 				gpuState = GPUSTATE_STALL;
 				downcount = 0;
 			} else if (downcount == 0 && !Memory::IsValidAddress(list.pc)) {
@@ -1048,12 +1305,18 @@ DLResult GPUCommon::ProcessDLQueue() {
 				break;
 			}
 
+#if PPSSPP_PLATFORM(WIIU)
+			dlLock.unlock();
+#endif
 			if (useFastRunLoop) {
 				// When no Ge debugger is active, we go full speed.
 				FastRunLoop(list);
 			} else {
 				// When a Ge debugger is active (or similar), we do more checking.
 				if (!SlowRunLoop(list)) {
+#if PPSSPP_PLATFORM(WIIU)
+					dlLock.lock();
+#endif
 					// Hit a breakpoint, so we set the state and bail. We can resume later.
 					// TODO: Cycle counting might need some more care?
 					FinishDeferred();
@@ -1063,9 +1326,15 @@ DLResult GPUCommon::ProcessDLQueue() {
 					return DLResult::DebugBreak;
 				}
 			}
+#if PPSSPP_PLATFORM(WIIU)
+			dlLock.lock();
+			listStall = __atomic_load_n(&list.stall, __ATOMIC_ACQUIRE);
+#else
+			listStall = list.stall;
+#endif
 
-			downcount = ListDowncount(list.pc, list.stall);
-			if (gpuState == GPUSTATE_STALL && list.pc != list.stall) {
+			downcount = ListDowncount(list.pc, listStall);
+			if (gpuState == GPUSTATE_STALL && list.pc != listStall) {
 				// Unstalled (Can this happen?)
 				gpuState = GPUSTATE_RUNNING;
 			}
@@ -1092,7 +1361,7 @@ DLResult GPUCommon::ProcessDLQueue() {
 					// that comes after this, but before we get to deliver the interrupt, shouldn't wait.
 					drawCompleteTicks = startingTicks + cyclesExecuted;
 					busyTicks = std::max(busyTicks, drawCompleteTicks);
-					__GeTriggerSync(GPU_SYNC_DRAW, 1, drawCompleteTicks);
+					TriggerSync(GPU_SYNC_DRAW, 1, drawCompleteTicks);
 				}
 				if (g_coreCollectDebugStats) {
 					gpuStats.perFrame.otherGPUCycles += cyclesExecuted;
@@ -1130,7 +1399,7 @@ DLResult GPUCommon::ProcessDLQueue() {
 	drawCompleteTicks = startingTicks + cyclesExecuted;
 	busyTicks = std::max(busyTicks, drawCompleteTicks);
 
-	__GeTriggerSync(GPU_SYNC_DRAW, 1, drawCompleteTicks);
+	TriggerSync(GPU_SYNC_DRAW, 1, drawCompleteTicks);
 	// Since the event is in CoreTiming, we're in sync.  Just set 0 now.
 	return DLResult::Done;
 }
@@ -1398,7 +1667,7 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
 			}
 			// TODO: Technically, jump/call/ret should generate an interrupt, but before the pc change maybe?
 			if (currentList->interruptsEnabled && trigger) {
-				if (__GeTriggerInterrupt(currentList->id, currentList->pc, startingTicks + cyclesExecuted)) {
+				if (TriggerInterrupt(currentList->id, currentList->pc, startingTicks + cyclesExecuted)) {
 					currentList->pendingInterrupt = true;
 					UpdateState(GPUSTATE_INTERRUPT);
 				}
@@ -1410,7 +1679,7 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
 		case PSP_GE_SIGNAL_HANDLER_PAUSE:
 			currentList->state = PSP_GE_DL_STATE_PAUSED;
 			if (currentList->interruptsEnabled) {
-				if (__GeTriggerInterrupt(currentList->id, currentList->pc, startingTicks + cyclesExecuted)) {
+				if (TriggerInterrupt(currentList->id, currentList->pc, startingTicks + cyclesExecuted)) {
 					currentList->pendingInterrupt = true;
 					UpdateState(GPUSTATE_INTERRUPT);
 				}
@@ -1435,7 +1704,7 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
 				cyclesExecuted += (int)(__DisplayPaceFrameEnd(paceListStartTicks_, doneTicks) - doneTicks);
 			}
 
-			if (currentList->interruptsEnabled && __GeTriggerInterrupt(currentList->id, currentList->pc, startingTicks + cyclesExecuted)) {
+			if (currentList->interruptsEnabled && TriggerInterrupt(currentList->id, currentList->pc, startingTicks + cyclesExecuted)) {
 				// The context is restored once the finish callback has run, which gets to see the state
 				// the list left behind.  Nothing else runs before then, see InterruptEnd().
 				currentList->pendingInterrupt = true;
@@ -1450,7 +1719,7 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
 				currentList->state = PSP_GE_DL_STATE_COMPLETED;
 				currentList->waitUntilTicks = startingTicks + cyclesExecuted;
 				busyTicks = std::max(busyTicks, currentList->waitUntilTicks);
-				__GeTriggerSync(GPU_SYNC_LIST, currentList->id, currentList->waitUntilTicks);
+				TriggerSync(GPU_SYNC_LIST, currentList->id, currentList->waitUntilTicks);
 			}
 			break;
 		}
@@ -1472,7 +1741,7 @@ void GPUCommon::CompleteFailedList(DisplayList &list) {
 	list.state = PSP_GE_DL_STATE_COMPLETED;
 	list.waitUntilTicks = startingTicks + cyclesExecuted;
 	busyTicks = std::max(busyTicks, list.waitUntilTicks);
-	__GeTriggerSync(GPU_SYNC_LIST, list.id, list.waitUntilTicks);
+	TriggerSync(GPU_SYNC_LIST, list.id, list.waitUntilTicks);
 }
 
 void GPUCommon::Execute_BoundingBox(u32 op, u32 diff) {
@@ -2130,6 +2399,9 @@ void GPUCommon::InterruptStart(int listid) {
 }
 
 void GPUCommon::InterruptEnd(int listid) {
+#if PPSSPP_PLATFORM(WIIU)
+	std::lock_guard<std::recursive_mutex> dlLock(dlMutex_);
+#endif
 	interruptRunning = false;
 	isbreak = false;
 
@@ -2163,6 +2435,9 @@ void GPUCommon::InterruptEnd(int listid) {
 
 // TODO: Maybe cleaner to keep this in GE and trigger the clear directly?
 void GPUCommon::SyncEnd(GPUSyncType waitType, int listid, bool wokeThreads) {
+#if PPSSPP_PLATFORM(WIIU)
+	std::lock_guard<std::recursive_mutex> dlLock(dlMutex_);
+#endif
 	if (waitType == GPU_SYNC_DRAW && wokeThreads)
 	{
 		for (int i = 0; i < DisplayListMaxCount; ++i) {
@@ -2174,6 +2449,9 @@ void GPUCommon::SyncEnd(GPUSyncType waitType, int listid, bool wokeThreads) {
 }
 
 bool GPUCommon::GetCurrentDisplayList(DisplayList &list) const {
+#if PPSSPP_PLATFORM(WIIU)
+	std::lock_guard<std::recursive_mutex> dlLock(dlMutex_);
+#endif
 	if (!currentList) {
 		return false;
 	}
@@ -2603,12 +2881,25 @@ void GPUCommon::DoBlockTransfer(u32 skipDrawReason) {
 // across the copy, what we actually sample looks like an ordinary texture that happens to have new
 // contents every frame, so we hash it, miss, and rebuild it - forever.
 void GPUCommon::NotifyVideoCopy(u32 dest, u32 src, int size) {
+#if PPSSPP_PLATFORM(WIIU)
+	if (geAsyncActive_.load(std::memory_order_acquire) && OSGetCurrentThread() != geThread_) {
+		RunOnGeThread([=]() { NotifyVideoCopy(dest, src, size); });
+		return;
+	}
+#endif
 	if (size > 0 && IsVideo(src)) {
 		NoteVideoRange(dest, (u32)size);
 	}
 }
 
 bool GPUCommon::PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags) {
+#if PPSSPP_PLATFORM(WIIU)
+	if (geAsyncActive_.load(std::memory_order_acquire) && OSGetCurrentThread() != geThread_) {
+		bool ret = false;
+		RunOnGeThread([&]() { ret = PerformMemoryCopy(dest, src, size, flags); });
+		return ret;
+	}
+#endif
 	PROFILE_THIS_SCOPE("gpu_memcpy");
 	if (size == 0) {
 		_dbg_assert_msg_(false, "Zero-sized PerformMemoryCopy: %08x -> %08x, size %d (flag: %d)", src, dest, size, (int)flags);
@@ -2656,6 +2947,13 @@ bool GPUCommon::PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags
 }
 
 bool GPUCommon::PerformMemorySet(u32 dest, u8 v, int size) {
+#if PPSSPP_PLATFORM(WIIU)
+	if (geAsyncActive_.load(std::memory_order_acquire) && OSGetCurrentThread() != geThread_) {
+		bool ret = false;
+		RunOnGeThread([&]() { ret = PerformMemorySet(dest, v, size); });
+		return ret;
+	}
+#endif
 	PROFILE_THIS_SCOPE("gpu_memset");
 	if (size == 0) {
 		_dbg_assert_msg_(false, "Zero-sized PerformMemorySet: %08x, value %02x, size %d", dest, v, size);
@@ -2691,6 +2989,13 @@ bool GPUCommon::PerformMemorySet(u32 dest, u8 v, int size) {
 }
 
 bool GPUCommon::PerformDelayedReadbackToMemory(u32 dest, int size) {
+#if PPSSPP_PLATFORM(WIIU)
+	if (geAsyncActive_.load(std::memory_order_acquire) && OSGetCurrentThread() != geThread_) {
+		bool ret = false;
+		RunOnGeThread([&]() { ret = PerformDelayedReadbackToMemory(dest, size); });
+		return ret;
+	}
+#endif
 	if (!framebufferManager_) {
 		// The software renderer draws to memory.
 		return PerformReadbackToMemory(dest, size);
@@ -2715,6 +3020,12 @@ bool GPUCommon::PerformWriteColorFromMemory(u32 dest, int size) {
 }
 
 void GPUCommon::PerformWriteFormattedFromMemory(u32 addr, int size, int frameWidth, GEBufferFormat format, int rectWidth) {
+#if PPSSPP_PLATFORM(WIIU)
+	if (geAsyncActive_.load(std::memory_order_acquire) && OSGetCurrentThread() != geThread_) {
+		RunOnGeThread([=]() { PerformWriteFormattedFromMemory(addr, size, frameWidth, format, rectWidth); });
+		return;
+	}
+#endif
 	NoteVideoRange(addr, (u32)size, (u32)(rectWidth * BufferFormatBytesPerPixel(format)));
 	if (Memory::IsVRAMAddress(addr)) {
 		framebufferManager_->PerformWriteFormattedFromMemory(addr, size, frameWidth, format, rectWidth);
@@ -2723,6 +3034,12 @@ void GPUCommon::PerformWriteFormattedFromMemory(u32 addr, int size, int frameWid
 }
 
 void GPUCommon::PerformWriteRectFromMemory(u32 addr, int stride, int width, int height, GEBufferFormat format) {
+#if PPSSPP_PLATFORM(WIIU)
+	if (geAsyncActive_.load(std::memory_order_acquire) && OSGetCurrentThread() != geThread_) {
+		RunOnGeThread([=]() { PerformWriteRectFromMemory(addr, stride, width, height, format); });
+		return;
+	}
+#endif
 	const int bpp = BufferFormatBytesPerPixel(format);
 	if (Memory::IsVRAMAddress(addr) && framebufferManager_) {
 		framebufferManager_->WriteRectFromMemory(addr, height * stride * bpp, stride, format, width);
@@ -2731,6 +3048,13 @@ void GPUCommon::PerformWriteRectFromMemory(u32 addr, int stride, int width, int 
 }
 
 bool GPUCommon::PerformReadbackStencilToMemory(u32 dest, int size) {
+#if PPSSPP_PLATFORM(WIIU)
+	if (geAsyncActive_.load(std::memory_order_acquire) && OSGetCurrentThread() != geThread_) {
+		bool ret = false;
+		RunOnGeThread([&]() { ret = PerformReadbackStencilToMemory(dest, size); });
+		return ret;
+	}
+#endif
 	if (Memory::IsVRAMAddress(dest) && framebufferManager_->MayIntersectFramebufferColor(dest)) {
 		return framebufferManager_->ReadbackStencilToMemory(dest, size);
 	}
@@ -2738,6 +3062,13 @@ bool GPUCommon::PerformReadbackStencilToMemory(u32 dest, int size) {
 }
 
 bool GPUCommon::PerformWriteStencilFromMemory(u32 dest, int size, WriteStencil flags) {
+#if PPSSPP_PLATFORM(WIIU)
+	if (geAsyncActive_.load(std::memory_order_acquire) && OSGetCurrentThread() != geThread_) {
+		bool ret = false;
+		RunOnGeThread([&]() { ret = PerformWriteStencilFromMemory(dest, size, flags); });
+		return ret;
+	}
+#endif
 	if (framebufferManager_->MayIntersectFramebufferColor(dest)) {
 		framebufferManager_->PerformWriteStencilFromMemory(dest, size, flags);
 		return true;

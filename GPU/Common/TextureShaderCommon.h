@@ -50,6 +50,8 @@ public:
 private:
 	Draw::DrawContext *draw_ = nullptr;
 	std::unordered_map<u32, ClutTexture *> texCache_;
+	u32 lastClutId_ = 0;
+	ClutTexture *lastClutTex_ = nullptr;
 };
 
 // For CLUT depal shaders, and other pre-bind texture shaders.

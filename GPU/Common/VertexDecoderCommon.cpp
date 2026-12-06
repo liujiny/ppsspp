@@ -290,6 +290,50 @@ void VertexDecoder::ComputeSkinMatrix(const float weights[8]) const {
 	vst1q_f32(skinMatrix, skin0);
 	vst1q_f32(skinMatrix + 4, skin1);
 	vst1q_f32(skinMatrix + 8, skin2);
+#elif PPSSPP_PLATFORM(WIIU)
+	const float *wPtr = weights;
+	const float *bPtr = gstate.boneMatrix;
+	int cnt = count;
+	__asm__ volatile(
+		".machine gekko\n"
+		"ps_sub 0, 0, 0\n"
+		"ps_sub 1, 1, 1\n"
+		"ps_sub 2, 2, 2\n"
+		"ps_sub 3, 3, 3\n"
+		"ps_sub 4, 4, 4\n"
+		"ps_sub 5, 5, 5\n"
+		"ps_sub 13, 13, 13\n"
+		"mtctr %2\n"
+		"1:\n"
+		"lfs 12, 0(%0)\n"
+		"fcmpu 0, 12, 13\n"
+		"beq 2f\n"
+		"psq_l 6, 0(%1), 0, 0\n"
+		"psq_l 7, 8(%1), 0, 0\n"
+		"psq_l 8, 16(%1), 0, 0\n"
+		"psq_l 9, 24(%1), 0, 0\n"
+		"psq_l 10, 32(%1), 0, 0\n"
+		"psq_l 11, 40(%1), 0, 0\n"
+		"ps_madds0 0, 6, 12, 0\n"
+		"ps_madds0 1, 7, 12, 1\n"
+		"ps_madds0 2, 8, 12, 2\n"
+		"ps_madds0 3, 9, 12, 3\n"
+		"ps_madds0 4, 10, 12, 4\n"
+		"ps_madds0 5, 11, 12, 5\n"
+		"2:\n"
+		"addi %0, %0, 4\n"
+		"addi %1, %1, 48\n"
+		"bdnz 1b\n"
+		"psq_st 0, 0(%3), 0, 0\n"
+		"psq_st 1, 8(%3), 0, 0\n"
+		"psq_st 2, 16(%3), 0, 0\n"
+		"psq_st 3, 24(%3), 0, 0\n"
+		"psq_st 4, 32(%3), 0, 0\n"
+		"psq_st 5, 40(%3), 0, 0\n"
+		".machine ppc\n"
+		: "+b"(wPtr), "+b"(bPtr)
+		: "r"(cnt), "b"(skinMatrix)
+		: "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "fr8", "fr9", "fr10", "fr11", "fr12", "fr13", "ctr", "cr0", "memory");
 #else
 	memset(skinMatrix, 0, sizeof(skinMatrix));
 	for (int j = 0; j < count; j++) {
@@ -1447,6 +1491,28 @@ void VertexDecoder::SetVertexType(u32 fmt, const VertexDecoderOptions &options, 
 	}
 }
 
+#if PPSSPP_PLATFORM(WIIU)
+namespace {
+struct WiiUVtxDecLUTs {
+	alignas(32) float u8Norm128[256];
+	alignas(32) float s8Norm128[256];
+	alignas(32) float s8Hi32768[256];
+	alignas(32) float u8Hi32768[256];
+	alignas(32) float u8Lo32768[256];
+	WiiUVtxDecLUTs() {
+		for (int i = 0; i < 256; i++) {
+			u8Norm128[i] = (float)i * (1.0f / 128.0f);
+			s8Norm128[i] = (float)(s8)i * (1.0f / 128.0f);
+			s8Hi32768[i] = (float)(s8)i * (256.0f / 32768.0f);
+			u8Hi32768[i] = (float)i * (256.0f / 32768.0f);
+			u8Lo32768[i] = (float)i * (1.0f / 32768.0f);
+		}
+	}
+};
+static const WiiUVtxDecLUTs g_wiiuVtxLUTs;
+}  // namespace
+#endif
+
 void VertexDecoder::DecodeVerts(u8 *decodedptr, const u8 *startPtr, const UVScale *uvScaleOffset, int count) const {
 	// Decode the vertices within the found bounds, once each
 	// decoded_ and ptr_ are used in the steps, so can't be turned into locals for speed.
@@ -1470,6 +1536,344 @@ void VertexDecoder::DecodeVerts(u8 *decodedptr, const u8 *startPtr, const UVScal
 		const u8 *ptr = startPtr;
 		u8 *decoded = decodedptr;
 		prescaleUV_ = uvScaleOffset;
+#if PPSSPP_PLATFORM(WIIU)
+		if (!throughmode && morphcount == 1 && !g_DoubleTextureCoordinates && pos != 0 && (skinInDecode || weighttype == 0)) {
+			const GETexMapMode uvMode = VertTypeIDUVGenMode(fmt_);
+			const bool prescale = (uvMode == GE_TEXMAP_TEXTURE_COORDS || uvMode == GE_TEXMAP_UNKNOWN);
+			const float uScale = prescale ? uvScaleOffset->uScale : 1.0f;
+			const float vScale = prescale ? uvScaleOffset->vScale : 1.0f;
+			const float uOff = prescale ? uvScaleOffset->uOff : 0.0f;
+			const float vOff = prescale ? uvScaleOffset->vOff : 0.0f;
+			const int tcType = tc;
+			const int colType = col;
+			const int nrmType = nrm;
+			const int posType = pos;
+			const int srcSize = size;
+			const int dstStride = stride;
+			const int uvOffDst = decFmt.uvoff;
+			const int c0OffDst = decFmt.c0off;
+			const int nrmOffDst = decFmt.nrmoff;
+			const int posOffDst = decFmt.posoff;
+			const u8 nrmFmtDst = decFmt.nrmfmt;
+
+			if (skinInDecode) {
+				const int nw = nweights;
+				const int wt = weighttype;
+				if (wt == 3 && tcType == 3 && colType == 0 && nrmType == 3 && posType == 3) {
+					const float * const bones = gstate.boneMatrix;
+					for (int vi = 0; vi < count; ++vi, ptr += srcSize, decoded += dstStride) {
+						const u32 *wraw = (const u32 *)ptr;
+						int active = 0;
+						int lastBone = 0;
+						u32 lastRaw = 0;
+						for (int j = 0; j < nw; ++j) {
+							u32 r = wraw[j];
+							if (r) {
+								lastBone = j;
+								lastRaw = r;
+								active++;
+							}
+						}
+						const float *mat = nullptr;
+						float matScale = 1.0f;
+						if (active == 1) {
+							mat = bones + lastBone * 12;
+							if (lastRaw != 0x0000803fU) {
+								u32 sw = __builtin_bswap32(lastRaw);
+								memcpy(&matScale, &sw, 4);
+							}
+						} else if (active > 1) {
+							float w[8];
+							for (int j = 0; j < nw; ++j) {
+								u32 r = wraw[j];
+								if (r) {
+									u32 sw = __builtin_bswap32(r);
+									memcpy(&w[j], &sw, 4);
+								} else {
+									w[j] = 0.0f;
+								}
+							}
+							ComputeSkinMatrix(w);
+							mat = skinMatrix;
+						}
+
+						const float_le *uvd = (const float_le *)(ptr + tcoff);
+						float *uv = (float *)(decoded + uvOffDst);
+						uv[0] = uvd[0] * uScale + uOff;
+						uv[1] = uvd[1] * vScale + vOff;
+
+						float *normal = (float *)(decoded + nrmOffDst);
+						float *pOut = (float *)(decoded + posOffDst);
+						if (!mat) {
+							normal[0] = normal[1] = normal[2] = 0.0f;
+							pOut[0] = pOut[1] = pOut[2] = 0.0f;
+						} else {
+							const float_le *fnv = (const float_le *)(ptr + nrmoff);
+							const float_le *fpv = (const float_le *)(ptr + posoff);
+							const float nx = fnv[0], ny = fnv[1], nz = fnv[2];
+							const float px = fpv[0], py = fpv[1], pz = fpv[2];
+							const float m0 = mat[0], m1 = mat[1], m2 = mat[2];
+							const float m3 = mat[3], m4 = mat[4], m5 = mat[5];
+							const float m6 = mat[6], m7 = mat[7], m8 = mat[8];
+							float onx = nx * m0 + ny * m3 + nz * m6;
+							float ony = nx * m1 + ny * m4 + nz * m7;
+							float onz = nx * m2 + ny * m5 + nz * m8;
+							float opx = px * m0 + py * m3 + pz * m6 + mat[9];
+							float opy = px * m1 + py * m4 + pz * m7 + mat[10];
+							float opz = px * m2 + py * m5 + pz * m8 + mat[11];
+							if (matScale != 1.0f) {
+								onx *= matScale; ony *= matScale; onz *= matScale;
+								opx *= matScale; opy *= matScale; opz *= matScale;
+							}
+							normal[0] = onx; normal[1] = ony; normal[2] = onz;
+							pOut[0] = opx; pOut[1] = opy; pOut[2] = opz;
+						}
+					}
+					return;
+				}
+				for (int vi = 0; vi < count; ++vi, ptr += srcSize, decoded += dstStride) {
+					float w[8];
+					int active = 0;
+					int lastBone = 0;
+					float lastW = 0.0f;
+					if (wt == 1) {
+						const u8 *wd = ptr;
+						for (int j = 0; j < nw; ++j) {
+							u8 b = wd[j];
+							if (b) {
+								float wf = g_wiiuVtxLUTs.u8Norm128[b];
+								w[j] = wf;
+								lastBone = j;
+								lastW = wf;
+								active++;
+							} else {
+								w[j] = 0.0f;
+							}
+						}
+					} else if (wt == 2) {
+						const u8 *wd = ptr;
+						for (int j = 0; j < nw; ++j) {
+							u8 lo = wd[j * 2];
+							u8 hi = wd[j * 2 + 1];
+							if (lo | hi) {
+								float wf = g_wiiuVtxLUTs.u8Hi32768[hi] + g_wiiuVtxLUTs.u8Lo32768[lo];
+								w[j] = wf;
+								lastBone = j;
+								lastW = wf;
+								active++;
+							} else {
+								w[j] = 0.0f;
+							}
+						}
+					} else {
+						const float_le *wd = (const float_le *)ptr;
+						for (int j = 0; j < nw; ++j) {
+							float wf = wd[j];
+							w[j] = wf;
+							if (wf != 0.0f) {
+								lastBone = j;
+								lastW = wf;
+								active++;
+							}
+						}
+					}
+
+					const float *mat = nullptr;
+					float matScale = 1.0f;
+					if (active == 1) {
+						mat = gstate.boneMatrix + lastBone * 12;
+						matScale = lastW;
+					} else if (active > 1) {
+						ComputeSkinMatrix(w);
+						mat = skinMatrix;
+					}
+
+					if (tcType) {
+						float *uv = (float *)(decoded + uvOffDst);
+						if (tcType == 1) {
+							const u8 *uvd = ptr + tcoff;
+							uv[0] = g_wiiuVtxLUTs.u8Norm128[uvd[0]] * uScale + uOff;
+							uv[1] = g_wiiuVtxLUTs.u8Norm128[uvd[1]] * vScale + vOff;
+						} else if (tcType == 2) {
+							const u8 *uvd = ptr + tcoff;
+							uv[0] = (g_wiiuVtxLUTs.u8Hi32768[uvd[1]] + g_wiiuVtxLUTs.u8Lo32768[uvd[0]]) * uScale + uOff;
+							uv[1] = (g_wiiuVtxLUTs.u8Hi32768[uvd[3]] + g_wiiuVtxLUTs.u8Lo32768[uvd[2]]) * vScale + vOff;
+						} else {
+							const float_le *uvd = (const float_le *)(ptr + tcoff);
+							uv[0] = uvd[0] * uScale + uOff;
+							uv[1] = uvd[1] * vScale + vOff;
+						}
+					}
+
+					if (colType) {
+						if (colType == 7) {
+							const u8 *cd = ptr + coloff;
+							if (cd[3] != 255)
+								gstate_c.vertexFullAlpha = false;
+							memcpy(decoded + c0OffDst, cd, 4);
+						} else if (colType == 6) {
+							u16 cd = *(const u16_le *)(ptr + coloff);
+							if ((cd >> 12) != 0xF)
+								gstate_c.vertexFullAlpha = false;
+							*(u32_le *)(decoded + c0OffDst) = RGBA4444ToRGBA8888(cd);
+						} else if (colType == 5) {
+							u16 cd = *(const u16_le *)(ptr + coloff);
+							if (!(cd >> 15))
+								gstate_c.vertexFullAlpha = false;
+							*(u32_le *)(decoded + c0OffDst) = RGBA5551ToRGBA8888(cd);
+						} else if (colType == 4) {
+							u16 cd = *(const u16_le *)(ptr + coloff);
+							*(u32_le *)(decoded + c0OffDst) = RGB565ToRGBA8888(cd);
+						}
+					}
+
+					if (nrmType) {
+						float *normal = (float *)(decoded + nrmOffDst);
+						if (!mat) {
+							normal[0] = normal[1] = normal[2] = 0.0f;
+						} else {
+							float nx, ny, nz;
+							if (nrmType == 1) {
+								const u8 *sv = ptr + nrmoff;
+								nx = g_wiiuVtxLUTs.s8Norm128[sv[0]];
+								ny = g_wiiuVtxLUTs.s8Norm128[sv[1]];
+								nz = g_wiiuVtxLUTs.s8Norm128[sv[2]];
+							} else if (nrmType == 2) {
+								const u8 *sv = ptr + nrmoff;
+								nx = g_wiiuVtxLUTs.s8Hi32768[sv[1]] + g_wiiuVtxLUTs.u8Lo32768[sv[0]];
+								ny = g_wiiuVtxLUTs.s8Hi32768[sv[3]] + g_wiiuVtxLUTs.u8Lo32768[sv[2]];
+								nz = g_wiiuVtxLUTs.s8Hi32768[sv[5]] + g_wiiuVtxLUTs.u8Lo32768[sv[4]];
+							} else {
+								const float_le *fv = (const float_le *)(ptr + nrmoff);
+								nx = fv[0]; ny = fv[1]; nz = fv[2];
+							}
+							if (matScale != 1.0f) {
+								nx *= matScale; ny *= matScale; nz *= matScale;
+							}
+							normal[0] = nx * mat[0] + ny * mat[3] + nz * mat[6];
+							normal[1] = nx * mat[1] + ny * mat[4] + nz * mat[7];
+							normal[2] = nx * mat[2] + ny * mat[5] + nz * mat[8];
+						}
+					}
+
+					{
+						float *pOut = (float *)(decoded + posOffDst);
+						if (!mat) {
+							pOut[0] = pOut[1] = pOut[2] = 0.0f;
+						} else {
+							float px, py, pz;
+							if (posType == 1) {
+								const u8 *sv = ptr + posoff;
+								px = g_wiiuVtxLUTs.s8Norm128[sv[0]];
+								py = g_wiiuVtxLUTs.s8Norm128[sv[1]];
+								pz = g_wiiuVtxLUTs.s8Norm128[sv[2]];
+							} else if (posType == 2) {
+								const u8 *sv = ptr + posoff;
+								px = g_wiiuVtxLUTs.s8Hi32768[sv[1]] + g_wiiuVtxLUTs.u8Lo32768[sv[0]];
+								py = g_wiiuVtxLUTs.s8Hi32768[sv[3]] + g_wiiuVtxLUTs.u8Lo32768[sv[2]];
+								pz = g_wiiuVtxLUTs.s8Hi32768[sv[5]] + g_wiiuVtxLUTs.u8Lo32768[sv[4]];
+							} else {
+								const float_le *fv = (const float_le *)(ptr + posoff);
+								px = fv[0]; py = fv[1]; pz = fv[2];
+							}
+							float ox = px * mat[0] + py * mat[3] + pz * mat[6] + mat[9];
+							float oy = px * mat[1] + py * mat[4] + pz * mat[7] + mat[10];
+							float oz = px * mat[2] + py * mat[5] + pz * mat[8] + mat[11];
+							if (matScale != 1.0f) {
+								ox *= matScale; oy *= matScale; oz *= matScale;
+							}
+							pOut[0] = ox; pOut[1] = oy; pOut[2] = oz;
+						}
+					}
+				}
+				return;
+			} else {
+				for (int vi = 0; vi < count; ++vi, ptr += srcSize, decoded += dstStride) {
+					if (tcType) {
+						float *uv = (float *)(decoded + uvOffDst);
+						if (tcType == 1) {
+							const u8 *uvd = ptr + tcoff;
+							uv[0] = g_wiiuVtxLUTs.u8Norm128[uvd[0]] * uScale + uOff;
+							uv[1] = g_wiiuVtxLUTs.u8Norm128[uvd[1]] * vScale + vOff;
+						} else if (tcType == 2) {
+							const u8 *uvd = ptr + tcoff;
+							uv[0] = (g_wiiuVtxLUTs.u8Hi32768[uvd[1]] + g_wiiuVtxLUTs.u8Lo32768[uvd[0]]) * uScale + uOff;
+							uv[1] = (g_wiiuVtxLUTs.u8Hi32768[uvd[3]] + g_wiiuVtxLUTs.u8Lo32768[uvd[2]]) * vScale + vOff;
+						} else {
+							const float_le *uvd = (const float_le *)(ptr + tcoff);
+							uv[0] = uvd[0] * uScale + uOff;
+							uv[1] = uvd[1] * vScale + vOff;
+						}
+					}
+
+					if (colType) {
+						if (colType == 7) {
+							const u8 *cd = ptr + coloff;
+							if (cd[3] != 255)
+								gstate_c.vertexFullAlpha = false;
+							memcpy(decoded + c0OffDst, cd, 4);
+						} else if (colType == 6) {
+							u16 cd = *(const u16_le *)(ptr + coloff);
+							if ((cd >> 12) != 0xF)
+								gstate_c.vertexFullAlpha = false;
+							*(u32_le *)(decoded + c0OffDst) = RGBA4444ToRGBA8888(cd);
+						} else if (colType == 5) {
+							u16 cd = *(const u16_le *)(ptr + coloff);
+							if (!(cd >> 15))
+								gstate_c.vertexFullAlpha = false;
+							*(u32_le *)(decoded + c0OffDst) = RGBA5551ToRGBA8888(cd);
+						} else if (colType == 4) {
+							u16 cd = *(const u16_le *)(ptr + coloff);
+							*(u32_le *)(decoded + c0OffDst) = RGB565ToRGBA8888(cd);
+						}
+					}
+
+					if (nrmType) {
+						if (nrmType == 1) {
+							const u8 *sv = ptr + nrmoff;
+							if (nrmFmtDst == DEC_FLOAT_3) {
+								float *normal = (float *)(decoded + nrmOffDst);
+								normal[0] = g_wiiuVtxLUTs.s8Norm128[sv[0]];
+								normal[1] = g_wiiuVtxLUTs.s8Norm128[sv[1]];
+								normal[2] = g_wiiuVtxLUTs.s8Norm128[sv[2]];
+							} else {
+								s8 *normal = (s8 *)(decoded + nrmOffDst);
+								normal[0] = (s8)sv[0]; normal[1] = (s8)sv[1]; normal[2] = (s8)sv[2]; normal[3] = 0;
+							}
+						} else if (nrmType == 2) {
+							const s16_le *sv = (const s16_le *)(ptr + nrmoff);
+							s16 *normal = (s16 *)(decoded + nrmOffDst);
+							normal[0] = sv[0]; normal[1] = sv[1]; normal[2] = sv[2]; normal[3] = 0;
+						} else {
+							const u32_le *fv = (const u32_le *)(ptr + nrmoff);
+							u32 *normal = (u32 *)(decoded + nrmOffDst);
+							normal[0] = fv[0]; normal[1] = fv[1]; normal[2] = fv[2];
+						}
+					}
+
+					{
+						float *pOut = (float *)(decoded + posOffDst);
+						if (posType == 1) {
+							const u8 *sv = ptr + posoff;
+							pOut[0] = g_wiiuVtxLUTs.s8Norm128[sv[0]];
+							pOut[1] = g_wiiuVtxLUTs.s8Norm128[sv[1]];
+							pOut[2] = g_wiiuVtxLUTs.s8Norm128[sv[2]];
+						} else if (posType == 2) {
+							const u8 *sv = ptr + posoff;
+							pOut[0] = g_wiiuVtxLUTs.s8Hi32768[sv[1]] + g_wiiuVtxLUTs.u8Lo32768[sv[0]];
+							pOut[1] = g_wiiuVtxLUTs.s8Hi32768[sv[3]] + g_wiiuVtxLUTs.u8Lo32768[sv[2]];
+							pOut[2] = g_wiiuVtxLUTs.s8Hi32768[sv[5]] + g_wiiuVtxLUTs.u8Lo32768[sv[4]];
+						} else {
+							const float_le *fle = (const float_le *)(ptr + posoff);
+							const float f4[4] = { fle[0], fle[1], fle[2], 0.0f };
+							Vec4F32::Load(f4).CleanNaNInfs().Store(pOut);
+						}
+					}
+				}
+				return;
+			}
+		}
+#endif
 		// Interpret the decode steps
 		const int steps = numSteps_;
 		for (; count; count--) {

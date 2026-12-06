@@ -19,6 +19,7 @@
 #pragma once
 
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "Common/PpcEmitter.h"
@@ -29,6 +30,13 @@
 #include "Core/MIPS/PPC/PpcIRRegCache.h"
 
 namespace MIPSComp {
+
+// Dispatcher stack frame layout (shared with PpcCompFPU.cpp for 8-byte FP/int scratch slot).
+static constexpr int PPC_SAVED_GPRS = 32 - 14;
+static constexpr int PPC_SAVED_FPRS = 32 - 14;
+static constexpr int PPC_FPR_SAVE_OFFSET = 8 + PPC_SAVED_GPRS * 4;
+static constexpr int PPC_SCRATCH_TEMP_OFFSET = PPC_FPR_SAVE_OFFSET + PPC_SAVED_FPRS * 8;
+static constexpr int PPC_FRAME_SIZE = (PPC_SCRATCH_TEMP_OFFSET + 8 + 15) & ~15;
 
 class PpcJitBackend : public PpcGen::PpcCodeBlock, public IRNativeBackend {
 public:
@@ -66,11 +74,11 @@ private:
 	void CompIR_FAssign(IRInst inst) override;
 	void CompIR_FCompare(IRInst inst) override;
 	void CompIR_FCondAssign(IRInst inst) override { CompIR_Generic(inst); }
-	void CompIR_FCvt(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FCvt(IRInst inst) override;
 	void CompIR_FLoad(IRInst inst) override;
-	void CompIR_FRound(IRInst inst) override { CompIR_Generic(inst); }
-	void CompIR_FSat(IRInst inst) override { CompIR_Generic(inst); }
-	void CompIR_FSpecial(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FRound(IRInst inst) override;
+	void CompIR_FSat(IRInst inst) override;
+	void CompIR_FSpecial(IRInst inst) override;
 	void CompIR_FStore(IRInst inst) override;
 	void CompIR_Generic(IRInst inst) override;
 	void CompIR_HiLo(IRInst inst) override;
@@ -87,9 +95,9 @@ private:
 	void CompIR_Transfer(IRInst inst) override;
 	void CompIR_VecArith(IRInst inst) override;
 	void CompIR_VecAssign(IRInst inst) override;
-	void CompIR_VecHoriz(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_VecHoriz(IRInst inst) override;
 	void CompIR_VecLoad(IRInst inst) override;
-	void CompIR_VecPack(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_VecPack(IRInst inst) override;
 	void CompIR_VecStore(IRInst inst) override;
 	void CompIR_ValidateAddress(IRInst inst) override { CompIR_Generic(inst); }
 
@@ -124,6 +132,7 @@ private:
 	// Set when the last IR instruction went through the interpreter (CompIR_Generic).
 	bool lastGeneric_ = false;
 	int logBlocks_ = 0;
+	std::unordered_set<int> forwardExitOffsets_;
 };
 
 class PpcJit : public IRNativeJit {

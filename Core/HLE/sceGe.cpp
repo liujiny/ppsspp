@@ -157,8 +157,7 @@ public:
 			DEBUG_LOG(Log::sceGe, "Ignoring interrupt for display list %d, already been released.", intrdata.listid);
 		}
 
-		DLResult result = gpu->ProcessDLQueue();
-		_dbg_assert_(result != DLResult::DebugBreak);
+		gpu->KickDLQueue();
 		return false;
 	}
 
@@ -213,8 +212,7 @@ public:
 		if (gpu->ShouldSplitOverGe()) {
 			hleSplitSyscallOverGe();
 		} else {
-			DLResult result = gpu->ProcessDLQueue();
-			_dbg_assert_(result != DLResult::DebugBreak);
+			gpu->KickDLQueue();
 		}
 	}
 };
@@ -420,7 +418,7 @@ u32 sceGeListEnQueue(MIPSState *mips, u32 listAddress, u32 stallAddress, int cal
 		if (gpu->ShouldSplitOverGe()) {
 			hleSplitSyscallOverGe();
 		} else {
-			gpu->ProcessDLQueue();
+			gpu->KickDLQueue();
 		}
 	}
 	hleEatCycles(490);
@@ -445,7 +443,7 @@ u32 sceGeListEnQueueHead(MIPSState *mips, u32 listAddress, u32 stallAddress, int
 		if (gpu->ShouldSplitOverGe()) {
 			hleSplitSyscallOverGe();
 		} else {
-			gpu->ProcessDLQueue();
+			gpu->KickDLQueue();
 		}
 	}
 	hleEatCycles(480);
@@ -473,7 +471,7 @@ static int sceGeListUpdateStallAddr(u32 displayListID, u32 stallAddress) {
 		if (gpu->ShouldSplitOverGe()) {
 			hleSplitSyscallOverGe();
 		} else {
-			gpu->ProcessDLQueue();
+			gpu->KickDLQueue();
 		}
 	}
 	return hleNoLog(retval);
@@ -512,7 +510,7 @@ static int sceGeContinue() {
 		if (gpu->ShouldSplitOverGe()) {
 			hleSplitSyscallOverGe();
 		} else {
-			gpu->ProcessDLQueue();
+			gpu->KickDLQueue();
 		}
 	}
 	hleEatCycles(220);
@@ -599,6 +597,9 @@ static int sceGeUnsetCallback(u32 cbID) {
 // Points to 512 32-bit words, where we can probably layout the context however we want
 // unless some insane game pokes it and relies on it...
 u32 sceGeSaveContext(u32 ctxAddr) {
+#if PPSSPP_PLATFORM(WIIU)
+	gpu->WaitForGEIdle();
+#endif
 	if (gpu->BusyDrawing()) {
 		// Real error code.
 		return hleLogWarning(Log::sceGe, -1, "lists in process, aborting");
@@ -616,6 +617,9 @@ u32 sceGeSaveContext(u32 ctxAddr) {
 }
 
 u32 sceGeRestoreContext(u32 ctxAddr) {
+#if PPSSPP_PLATFORM(WIIU)
+	gpu->WaitForGEIdle();
+#endif
 	if (gpu->BusyDrawing()) {
 		return hleLogWarning(Log::sceGe, SCE_KERNEL_ERROR_BUSY, "lists in process, aborting");
 	}

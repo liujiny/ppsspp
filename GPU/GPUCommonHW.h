@@ -98,6 +98,9 @@ protected:
 	u32 CheckGPUFeaturesLate(u32 features) const;
 
 	int msaaLevel_ = 0;
+	uint32_t lastVertTypeID_ = 0xFFFFFFFF;
+	VertexDecoder *lastDecoder_ = nullptr;
+	VirtualFramebuffer *cachedRenderVfb_ = nullptr;
 	ShaderManagerCommon *shaderManager_ = nullptr;
 	bool curFramebufferDirty_ = false;
 };

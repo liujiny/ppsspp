@@ -48,6 +48,9 @@
 #include "Core/HLE/ErrorCodes.h"
 #include "Core/HLE/FunctionWrappers.h"
 #include "Core/HLE/sceSas.h"
+#if PPSSPP_PLATFORM(WIIU)
+#include <coreinit/thread.h>
+#endif
 #include "Core/HLE/sceVideocodec.h"
 #include "Core/HLE/sceKernel.h"
 #include "Core/HLE/sceKernelThread.h"
@@ -91,6 +94,9 @@ bool *__SasGetGlobalMuteFlag() {
 
 int __SasThread() {
 	SetCurrentThreadName("SAS");
+#if PPSSPP_PLATFORM(WIIU)
+	OSSetThreadAffinity(OSGetCurrentThread(), OS_THREAD_ATTRIB_AFFINITY_CPU0);
+#endif
 
 	std::unique_lock<std::mutex> guard(sasWakeMutex);
 	while (sasThreadState != SasThreadState::DISABLED) {

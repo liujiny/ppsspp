@@ -585,7 +585,8 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 		// A texture with an indexed replacement for the GPU gets its colors in the shader too.
 		const bool gpuIndexed = isClut8Or4 && !gpuIndexedKeys_.empty() && clutRenderAddress_ == 0xFFFFFFFF &&
 			gpuIndexedKeys_.count(TexCacheEntry::CacheKey(texaddr, texFormat, dim, 0)) != 0;
-		if (isClut8Or4 && ((PSP_CoreParameter().compat.flags().TextureCLUTInShader && !replacer_.Enabled()) || gpuIndexed)) {
+		const bool bigClut4 = texFormat == GE_TFMT_CLUT4 && (w * h >= 16384);
+		if (isClut8Or4 && (((PSP_CoreParameter().compat.flags().TextureCLUTInShader || bigClut4) && !replacer_.Enabled()) || gpuIndexed)) {
 			if (clutLastFormat_ != gstate.clutformat) {
 				// We update here because the clut format can be specified after the load.
 				// TODO: Unify this as far as possible (I think only GLES backend really needs its own implementation due to different component order).
@@ -616,15 +617,36 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 	u8 maxLevel = gstate.getTextureMaxLevel();
 	const bool swizzled = gstate.isTextureSwizzled();
 
-	TexCache::const_iterator entryIter = cache_.Map().find(cachekey);
-
 	// Note: It's necessary to reset needshadertexclamp, for otherwise DIRTY_TEXCLAMP won't get set later.
 	// Should probably revisit how this works..
 	gstate_c.SetNeedShaderTexclamp(false);
 	gstate_c.skipDrawReason &= ~SKIPDRAW_BAD_FB_TEXTURE;
 
+	if (TexCacheEntry *fastEntry = cache_.FindFast(cachekey)) {
+		if (fastEntry->MatchesProperties(dim, texFormat, maxLevel) &&
+			(((fastEntry->status & TexStatus::CLUT_GPU) != 0) == hasClutGPU) &&
+			(fastEntry->status & (TexStatus::FRAMEBUFFER_OVERLAP | TexStatus::TO_SCALE | TexStatus::TO_REPLACE | TexStatus::VIDEO | TexStatus::HASH_RECHECK)) == 0) {
+			bool fastNoRehash = (fastEntry->status & (TexStatus::RELIABLE | TexStatus::IS_PPGE_ATLAS)) != 0 ||
+				fastEntry->lastSyncDomain == gstate_c.textureSyncTimeDomain;
+#if PPSSPP_PLATFORM(WIIU)
+			if (!fastNoRehash && (fastEntry->addr & 0x0F000000) >= 0x08000000 &&
+				(uint32_t)(gstate_c.textureSyncTimeDomain - fastEntry->lastSyncDomain) < 60) {
+				fastNoRehash = true;
+			}
+#endif
+			if (fastNoRehash) {
+				gstate_c.curTextureWidth = w;
+				gstate_c.curTextureHeight = h;
+				return ApplyTextureFinish(fastEntry, doBind);
+			}
+		}
+	}
+
+	TexCache::const_iterator entryIter = cache_.Map().find(cachekey);
+
 	if (entryIter != cache_.Map().end()) {
 		TexCacheEntry *entry = entryIter->second.get();
+		cache_.CacheFast(cachekey, entry);
 
 		// Validate the texture still matches the cache entry.
 		bool match = entry->MatchesProperties(dim, texFormat, maxLevel);
@@ -799,7 +821,7 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 
 					// Start by throwing the old entry into the secondary cache - but only if not video.
 					// If it's video, just drop it.
-					if (!isVideo) {
+					if (!isVideo && !(entry->status & TexStatus::CLUT8_INDEXED)) {
 						TexCache::iterator secondIterOld = secondCache_.find(secondKeyOld);
 						if (secondIterOld == secondCache_.end()) {
 							DEBUG_LOG(Log::TexCache, "%08x: Hash changed from old %08x to new %08x, moving old entry to secondary cache (%dx%d)", texaddr, entry->fullhash, newFullHash, w, h);
@@ -1724,10 +1746,18 @@ void TextureCacheCommon::LoadClut(u32 clutAddr, u32 loadBytes, GPURecord::Record
 			}
 		}
 #else
-		Memory::MemcpyUnchecked(clutBufRaw_, clutAddr, bytes);
+		const u8 *srcClut = Memory::GetPointerUnchecked(clutAddr);
+		if (clutRenderAddress_ == 0xFFFFFFFF && clutLastFormat_ != 0xFFFFFFFF &&
+			bytes == loadBytes && bytes == lastClutLoadBytes_ && clutAddr == lastClutLoadAddr_ &&
+			memcmp(clutBufRaw_, srcClut, bytes) == 0) {
+			return;
+		}
+		memcpy(clutBufRaw_, srcClut, bytes);
 		if (bytes < loadBytes) {
 			memset((u8 *)clutBufRaw_ + bytes, 0x00, loadBytes - bytes);
 		}
+		lastClutLoadAddr_ = clutAddr;
+		lastClutLoadBytes_ = bytes;
 #endif
 	}
 
@@ -2032,11 +2062,29 @@ inline u32 TfmtRawToFullAlpha(GETextureFormat fmt) {
 // Used for converting CLUT4 to CLUT8.
 // Could SIMD or whatever, though will hardly be a bottleneck.
 static void Expand4To8Bits(u8 *dest, const u8 *src, int srcWidth) {
-	for (int i = 0; i < (srcWidth + 1) / 2; i++) {
-		u8 lower = src[i] & 0xF;
-		u8 upper = src[i] >> 4;
-		dest[i * 2] = lower;
-		dest[i * 2 + 1] = upper;
+	int i = 0;
+	const int pairs = (srcWidth + 1) / 2;
+	while (i + 4 <= pairs) {
+		u8 b0 = src[i + 0];
+		u8 b1 = src[i + 1];
+		u8 b2 = src[i + 2];
+		u8 b3 = src[i + 3];
+		dest[0] = b0 & 0xF;
+		dest[1] = b0 >> 4;
+		dest[2] = b1 & 0xF;
+		dest[3] = b1 >> 4;
+		dest[4] = b2 & 0xF;
+		dest[5] = b2 >> 4;
+		dest[6] = b3 & 0xF;
+		dest[7] = b3 >> 4;
+		dest += 8;
+		i += 4;
+	}
+	for (; i < pairs; i++) {
+		u8 b = src[i];
+		dest[0] = b & 0xF;
+		dest[1] = b >> 4;
+		dest += 2;
 	}
 }
 
@@ -2929,14 +2977,21 @@ void TexCacheMap::Insert(u64 key, TexCacheEntry *entry) {
 	}
 	slot.reset(entry);
 	AddRange(entry);
+	CacheFast(key, entry);
 }
 
 TexCache::const_iterator TexCacheMap::Erase(TexCache::const_iterator it) {
+	FastSlot &fs = fastCache_[FastSlotIdx(it->first)];
+	if (fs.key == it->first)
+		fs.entry = nullptr;
 	RemoveRange(it->second.get());
 	return map_.erase(it);
 }
 
 TexCacheEntry *TexCacheMap::Release(TexCache::const_iterator it) {
+	FastSlot &fs = fastCache_[FastSlotIdx(it->first)];
+	if (fs.key == it->first)
+		fs.entry = nullptr;
 	// erase() of an empty range turns it into a non-const iterator, to release the unique_ptr.
 	TexCache::iterator mutableIt = map_.erase(it, it);
 	TexCacheEntry *entry = mutableIt->second.release();
@@ -2947,6 +3002,7 @@ TexCacheEntry *TexCacheMap::Release(TexCache::const_iterator it) {
 
 void TexCacheMap::Clear() {
 	map_.clear();
+	memset(fastCache_, 0, sizeof(fastCache_));
 	ranges_.clear();
 	bigRanges_.clear();
 }

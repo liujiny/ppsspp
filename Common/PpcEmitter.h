@@ -197,6 +197,12 @@ public:
 	void FMR(PpcFReg fd, PpcFReg fb) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fb << 11) | (72 << 1)); }
 	void FNEG(PpcFReg fd, PpcFReg fb) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fb << 11) | (40 << 1)); }
 	void FABS(PpcFReg fd, PpcFReg fb) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fb << 11) | (264 << 1)); }
+	void FSEL(PpcFReg fd, PpcFReg fa, PpcFReg fc, PpcFReg fb) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fa << 16) | ((u32)fb << 11) | ((u32)fc << 6) | (23 << 1)); }
+	void FSUB(PpcFReg fd, PpcFReg fa, PpcFReg fb) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fa << 16) | ((u32)fb << 11) | (20 << 1)); }
+	void FMUL(PpcFReg fd, PpcFReg fa, PpcFReg fc) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fa << 16) | ((u32)fc << 6) | (25 << 1)); }
+	void FRSQRTE(PpcFReg fd, PpcFReg fb) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fb << 11) | (26 << 1)); }
+	void FRSP(PpcFReg fd, PpcFReg fb) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fb << 11) | (12 << 1)); }
+	void FCTIW(PpcFReg fd, PpcFReg fb) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fb << 11) | (14 << 1)); }
 	void FCTIWZ(PpcFReg fd, PpcFReg fb) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fb << 11) | (15 << 1)); }
 	// Unordered compare into a CR field: LT, GT, EQ, UN.
 	void FCMPU(PpcFReg fa, PpcFReg fb, int cr = 0) { Write32((63u << 26) | ((u32)cr << 23) | ((u32)fa << 16) | ((u32)fb << 11)); }
@@ -210,6 +216,7 @@ public:
 	void STBX(PpcReg rs, PpcReg ra, PpcReg rb) { XLoad(rs, ra, rb, 215); }
 	void STWBRX(PpcReg rs, PpcReg ra, PpcReg rb) { XLoad(rs, ra, rb, 662); }
 	void STHBRX(PpcReg rs, PpcReg ra, PpcReg rb) { XLoad(rs, ra, rb, 918); }
+	void STFIWX(PpcFReg fs, PpcReg ra, PpcReg rb) { XLoad((PpcReg)fs, ra, rb, 983); }
 
 	void TRAP() { Write32(0x7FE00008); }
 
