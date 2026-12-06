@@ -23,6 +23,10 @@
 #include "Common/TimeUtil.h"
 #include "Common/Log.h"
 #include "Core/FileLoaders/RamCachingFileLoader.h"
+#if PPSSPP_PLATFORM(WIIU)
+#include <coreinit/memdefaultheap.h>
+#include <coreinit/memexpheap.h>
+#endif
 
 // Takes ownership of backend.
 RamCachingFileLoader::RamCachingFileLoader(FileLoader *backend)
@@ -94,8 +98,20 @@ void RamCachingFileLoader::InitCache() {
 		return;
 	}
 	u32 blockCount = (u32)((filesize_ + BLOCK_SIZE - 1) >> BLOCK_SHIFT);
+	const size_t allocSize = (size_t)blockCount << BLOCK_SHIFT;
+#if PPSSPP_PLATFORM(WIIU)
+	// Leave at least 160 MiB of MEM2 headroom for GX2 buffers, shaders, and savestates.
+	constexpr size_t kMinFreeHeadroom = 160u * 1024u * 1024u;
+	MEMHeapHandle mem2 = MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2);
+	uint32_t avail = mem2 ? MEMGetAllocatableSizeForExpHeapEx(mem2, 4) : 0;
+	if (allocSize + kMinFreeHeadroom > (size_t)avail) {
+		WARN_LOG(Log::IO, "WiiU: ISO (%u MiB) too large for available MEM2 (%u MiB), falling back to SD reads",
+			(unsigned)(allocSize >> 20), (unsigned)(avail >> 20));
+		return;
+	}
+#endif
 	// Overallocate for the last block.
-	cache_ = (u8 *)malloc((size_t)blockCount << BLOCK_SHIFT);
+	cache_ = (u8 *)malloc(allocSize);
 	if (cache_ == nullptr) {
 		ERROR_LOG(Log::IO, "Failed to allocate cache for Cache full ISO in RAM! Will fall back to regular reads.");
 		return;

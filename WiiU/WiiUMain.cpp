@@ -373,6 +373,7 @@ bool System_GetPropertyBool(SystemProperty prop) {
 	case SYSPROP_HAS_BACK_BUTTON: return true;
 	case SYSPROP_APP_GOLD: return false;
 	case SYSPROP_CAN_JIT: return WiiUCodegenAvailable();
+	case SYSPROP_ENOUGH_RAM_FOR_FULL_ISO: return true;
 	default: return false;
 	}
 }
@@ -438,9 +439,10 @@ int main(int argc, char **argv) {
 	// Auto-load ROM disabled: boot into PPSSPP menu so any game can be selected.
 	NativeInit(1, args, opts, kAppDir, kMemstickDir, nullptr);
 	g_logManager.SetFileLogPath(Path(std::string(kMemstickDir) + "/ppsspp_log.txt"));
-	g_logManager.SetOutputsEnabled(LogOutput::File);
-	g_logManager.SetAllLogLevels(LogLevel::LINFO);
-	g_logManager.SetAllLogEnable(true);
+	// Disable continuous SD card log writes by default to avoid periodic SD I/O stutters.
+	g_logManager.SetOutputsEnabled((LogOutput)0);
+	g_logManager.SetAllLogLevels(LogLevel::LERROR);
+	g_logManager.SetAllLogEnable(false);
 	INFO_LOG(Log::System, "Wii U frontend: NativeInit done, backbuffer %dx%d", g_backbufferWidth, g_backbufferHeight);
 	BootLog("NativeInit done");
 
