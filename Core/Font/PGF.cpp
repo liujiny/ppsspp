@@ -332,8 +332,11 @@ bool PGF::ReadPtr(const u8 *ptr, size_t dataSize) {
 	// Pregenerate glyphs. charPointers come from the (attacker-controlled)
 	// char pointer table, so their offsets into fontData must be validated.
 	// ReadCharGlyph/ReadShadowGlyph bounds-check charPtr internally.
+	// A pointer counts 4-byte words. Ones past the data are skipped before the multiply, which can
+	// wrap a 32-bit size_t and get past those checks.
+	const size_t maxCharPointer = fontDataSize / 4;
 	for (size_t i = 0; i < glyphs.size(); i++) {
-		if (charPointers[i] < 0)
+		if (charPointers[i] < 0 || (size_t)charPointers[i] > maxCharPointer)
 			continue;
 		size_t charPtr = (size_t)charPointers[i] * 4 * 8;
 		ReadCharGlyph(fontData, charPtr, glyphs[i]);
@@ -344,7 +347,7 @@ bool PGF::ReadPtr(const u8 *ptr, size_t dataSize) {
 		size_t shadowId = glyphs[i].shadowID;
 		if (shadowId < shadowMap.size()) {
 			size_t charId = shadowMap[shadowId];
-			if (charId < shadowGlyphs.size() && charPointers[charId] >= 0) {
+			if (charId < shadowGlyphs.size() && charPointers[charId] >= 0 && (size_t)charPointers[charId] <= maxCharPointer) {
 				size_t charPtr = (size_t)charPointers[charId] * 4 * 8;
 				// TODO: check for pre existing shadow glyph
 				ReadShadowGlyph(fontData, charPtr, shadowGlyphs[charId]);
