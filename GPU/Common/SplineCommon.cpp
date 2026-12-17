@@ -1444,7 +1444,8 @@ void DrawEngineCommon::SubmitCurve(const void *control_points, const void *indic
 	ClipInfoFlags clipInfoFlags{};
 	if (!(origVertType & GE_VTYPE_THROUGH)) {
 		const int numTested = index_upper_bound - index_lower_bound + 1;
-		if (!TestBoundingBoxFast(gstate_c.cullMatrix, simplified_control_points + index_lower_bound, nullptr, numTested, vdecoder, vertType & ~GE_VTYPE_IDX_MASK, &clipInfoFlags)) {
+		// simplified_control_points are SimpleVertex in host endianness (already decoded by NormalizeVertices).
+		if (!TestBoundingBoxFast(gstate_c.cullMatrix, simplified_control_points + index_lower_bound, nullptr, numTested, vdecoder, vertType & ~GE_VTYPE_IDX_MASK, &clipInfoFlags, false, true)) {
 			gpuStats.perFrame.numCulledDraws++;
 			return;
 		}
@@ -1487,6 +1488,34 @@ void DrawEngineCommon::SubmitCurve(const void *control_points, const void *indic
 	vertTypeID = GetVertTypeID(vertTypeWithIndex16, gstate.getUVGenMode());
 	int generatedBytesRead;
 	if (output.count) {
+#if COMMON_BIG_ENDIAN
+		int maxOutVert = -1;
+		if (!predecoded) {
+			for (int i = 0; i < output.count; i++) {
+				if ((int)output.indices[i] > maxOutVert)
+					maxOutVert = output.indices[i];
+			}
+			// DispatchSubmitPrim runs VertexDecoder on output.vertices, which reads float_le.
+			// SimpleVertex::color_32 is already u32_le (RGBA byte order); swap the 8 float fields to LE.
+			for (int i = 0; i <= maxOutVert; i++) {
+				SimpleVertex &sv = output.vertices[i];
+				auto swapF = [](float &f) {
+					u32 u;
+					memcpy(&u, &f, 4);
+					u = bswap32(u);
+					memcpy(&f, &u, 4);
+				};
+				swapF(sv.uv[0]);
+				swapF(sv.uv[1]);
+				swapF(sv.nrm.x);
+				swapF(sv.nrm.y);
+				swapF(sv.nrm.z);
+				swapF(sv.pos.x);
+				swapF(sv.pos.y);
+				swapF(sv.pos.z);
+			}
+		}
+#endif
 		// SubmitPrim/GetIndexBounds read GE_VTYPE_IDX_16BIT indices as little-endian u16_le.
 		SwapS16ToLE(output.indices, output.count);
 		ClipInfoFlags flags = clipInfoFlags;

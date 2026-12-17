@@ -131,9 +131,9 @@ void DrawEngineCommon::DispatchSubmitImm(GEPrimitiveType prim, TransformedVertex
 	// through vertices.
 	// Since the only known use is Thrillville and it only uses it to clear, we just use color and pos.
 	struct ImmVertex {
-		float uv[2];
+		float_le uv[2];
 		uint32_t color;
-		float xyz[3];
+		float_le xyz[3];
 	};
 	std::vector<ImmVertex> temp;
 	temp.resize(vertexCount);
@@ -382,10 +382,10 @@ static inline const s8 *BoundingBoxVertex(const s8 *srcdata, const void *idata, 
 	}
 }
 
-template<u32 posFmt>
+template<u32 posFmt, bool hostEndian = false>
 static inline Vec4F32 BoundingBoxPos(const s8 *data) {
 #if COMMON_BIG_ENDIAN
-	// Straight from PSP memory, which is little-endian. The fourth lane is never used.
+	// Straight from PSP memory (little-endian), unless hostEndian is set (e.g. SimpleVertex). The fourth lane is never used.
 	switch (posFmt) {
 	case GE_VTYPE_POS_8BIT: return Vec4F32::LoadS8Norm(data);
 	case GE_VTYPE_POS_16BIT:
@@ -396,9 +396,15 @@ static inline Vec4F32 BoundingBoxPos(const s8 *data) {
 	}
 	default:
 	{
-		const float_le *p = (const float_le *)data;
-		const float f[4] = { p[0], p[1], p[2], 0.0f };
-		return Vec4F32::Load(f);
+		if constexpr (hostEndian) {
+			const float *p = (const float *)data;
+			const float f[4] = { p[0], p[1], p[2], 0.0f };
+			return Vec4F32::Load(f);
+		} else {
+			const float_le *p = (const float_le *)data;
+			const float f[4] = { p[0], p[1], p[2], 0.0f };
+			return Vec4F32::Load(f);
+		}
 	}
 	}
 #else
@@ -464,7 +470,7 @@ static const WiiUNormLUTs g_wiiuBboxLUTs;
 }  // namespace
 #endif
 
-template<u32 posFmt, u32 idxFmt>
+template<u32 posFmt, u32 idxFmt, bool hostEndian = false>
 static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, bool cpuCullSupported, ClipInfoFlags *clipInfoFlags) {
 #if PPSSPP_PLATFORM(WIIU)
 	const int stride = dec->VertexSize();
@@ -493,6 +499,11 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
 			vx = g_wiiuBboxLUTs.s8Hi32768[p[1]] + g_wiiuBboxLUTs.u8Lo32768[p[0]];
 			vy = g_wiiuBboxLUTs.s8Hi32768[p[3]] + g_wiiuBboxLUTs.u8Lo32768[p[2]];
 			vz = g_wiiuBboxLUTs.s8Hi32768[p[5]] + g_wiiuBboxLUTs.u8Lo32768[p[4]];
+		} else if constexpr (hostEndian) {
+			const float *p = (const float *)vp;
+			vx = p[0];
+			vy = p[1];
+			vz = p[2];
 		} else {
 			const float_le *p = (const float_le *)vp;
 			vx = p[0];
@@ -607,10 +618,10 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
 	const bool depthClip = gstate.isDepthClipEnabled();
 
 	for (int i = 0; i < vertexCount; i += 4) {
-		Vec4F32 objX = BoundingBoxPos<posFmt>(BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i));
-		Vec4F32 objY = BoundingBoxPos<posFmt>(BoundingBoxVertex<idxFmt>(srcdata, idata, stride, std::min(i + 1, last)));
-		Vec4F32 objZ = BoundingBoxPos<posFmt>(BoundingBoxVertex<idxFmt>(srcdata, idata, stride, std::min(i + 2, last)));
-		Vec4F32 unused = BoundingBoxPos<posFmt>(BoundingBoxVertex<idxFmt>(srcdata, idata, stride, std::min(i + 3, last)));
+		Vec4F32 objX = BoundingBoxPos<posFmt, hostEndian>(BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i));
+		Vec4F32 objY = BoundingBoxPos<posFmt, hostEndian>(BoundingBoxVertex<idxFmt>(srcdata, idata, stride, std::min(i + 1, last)));
+		Vec4F32 objZ = BoundingBoxPos<posFmt, hostEndian>(BoundingBoxVertex<idxFmt>(srcdata, idata, stride, std::min(i + 2, last)));
+		Vec4F32 unused = BoundingBoxPos<posFmt, hostEndian>(BoundingBoxVertex<idxFmt>(srcdata, idata, stride, std::min(i + 3, last)));
 		Vec4F32::Transpose(objX, objY, objZ, unused);
 
 		// The same operations in the same order as AsVec3ByMatrix44(), so the same rounding.
@@ -887,13 +898,18 @@ void DrawEngineCommon::CheckSkinnedMinMaxZ(bool useHWTransform) {
 #endif
 }
 
-bool DrawEngineCommon::TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, u32 vertType, ClipInfoFlags *flags, bool cpuCullSupported) {
+bool DrawEngineCommon::TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, u32 vertType, ClipInfoFlags *flags, bool cpuCullSupported, bool hostEndian) {
 	// Although this may lead to drawing that shouldn't happen, the viewport is more complex on VR.
 	// Let's always say objects are within bounds.
 	if (gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
 		return true;
 	} else if (vertexCount == 0) {
 		return false;
+	}
+
+	if (hostEndian) {
+		// Normalized SimpleVertex control points from SubmitCurve: unindexed host-endian floats.
+		return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_NONE, true>(cullMatrix, vdata, nullptr, vertexCount, dec, cpuCullSupported, flags);
 	}
 
 	// Dispatching like this is a bit ugly, but we want to avoid every possible overhead *inside* TestBoundingBoxFast.
